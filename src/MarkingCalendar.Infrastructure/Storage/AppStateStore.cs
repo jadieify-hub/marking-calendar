@@ -17,7 +17,8 @@ public sealed record AppState(
     IReadOnlyList<string> SelectedSectors = null!,
     IReadOnlyDictionary<string, bool> ManualGroups = null!,
     bool OnboardingCompleted = false,
-    bool ChangeNotificationsEnabled = true)
+    bool ChangeNotificationsEnabled = true,
+    IReadOnlyList<string> ProcessedGroupRenameBatchIds = null!)
 {
     private static readonly HashSet<string> KnownRoles = ["retail", "producer", "wholesale"];
     public static AppState Initial { get; } = new(6, [], [], "auto", true, null, [], [], [], new Dictionary<string, bool>(), false, true);
@@ -93,7 +94,8 @@ public sealed record AppState(
         var manualGroups = NormalizeManualGroups(state.ManualGroups);
         var theme = state.Theme is "light" or "dark" ? state.Theme : "auto";
         var onboardingCompleted = state.OnboardingCompleted || (state.Version < 5 && groups.Length > 0);
-        return new AppState(6, seen, groups, theme, state.PublicHistoryEnabled, state.LastPublicHistorySync, hiddenGroups, roles, sectors, manualGroups, onboardingCompleted, state.ChangeNotificationsEnabled);
+        var processedRenames = NormalizeValues(state.ProcessedGroupRenameBatchIds, StringComparer.Ordinal);
+        return new AppState(6, seen, groups, theme, state.PublicHistoryEnabled, state.LastPublicHistorySync, hiddenGroups, roles, sectors, manualGroups, onboardingCompleted, state.ChangeNotificationsEnabled, processedRenames);
     }
 
     private static string[] NormalizeValues(IEnumerable<string>? values, StringComparer comparer) =>
@@ -166,7 +168,8 @@ public sealed class AppStateStore(AppPaths paths, IAtomicFileWriter writer)
             persisted.SelectedSectors ?? [],
             persisted.ManualGroups ?? new Dictionary<string, bool>(),
             persisted.OnboardingCompleted ?? false,
-            persisted.ChangeNotificationsEnabled ?? true));
+            persisted.ChangeNotificationsEnabled ?? true,
+            persisted.ProcessedGroupRenameBatchIds ?? []));
     }
 
     public async Task SaveAsync(AppState state, CancellationToken cancellationToken)
@@ -209,5 +212,6 @@ public sealed class AppStateStore(AppPaths paths, IAtomicFileWriter writer)
         IReadOnlyList<string>? SelectedSectors,
         IReadOnlyDictionary<string, bool>? ManualGroups,
         bool? OnboardingCompleted,
-        bool? ChangeNotificationsEnabled);
+        bool? ChangeNotificationsEnabled,
+        IReadOnlyList<string>? ProcessedGroupRenameBatchIds);
 }

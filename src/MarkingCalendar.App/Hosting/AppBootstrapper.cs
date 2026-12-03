@@ -483,9 +483,11 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
     {
         if (_stateStore is null) return;
         var update = GroupSubscriptionUpdater.Apply(_state, _history.Batches);
+        if (!update.StateChanged) return;
+        var updatedState = update.State.WithSeen(update.AppliedRenames.Select(item => item.BatchId));
+        await _stateStore.SaveAsync(updatedState, cancellationToken).ConfigureAwait(false);
+        _state = updatedState;
         if (update.AppliedRenames.Count == 0) return;
-        _state = update.State.WithSeen(update.AppliedRenames.Select(item => item.BatchId));
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
         foreach (var applied in update.AppliedRenames)
         {
             var rename = applied.Rename;

@@ -18,6 +18,7 @@ public sealed class AppStateStoreTests
 
             Assert.Equal(6, loaded.Version);
             Assert.Equal(["batch-42"], loaded.SeenBatchIds);
+            Assert.Empty(loaded.ProcessedGroupRenameBatchIds);
             Assert.Equal(["радиоэлектроника"], loaded.SelectedGroups);
             Assert.Equal("auto", loaded.Theme);
             Assert.True(loaded.PublicHistoryEnabled);
