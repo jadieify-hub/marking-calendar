@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-19T14:51:43.775789+00:00",
-  "snapshotId": "ff23e1ae3620bb72b86de422d650dbba2e39188c2c6b1c6574ffe6dd257cf05b",
-  "eventCount": 434,
-  "batchCount": 7,
+  "generatedAt": "2026-12-21T09:44:32.6823185+00:00",
+  "snapshotId": "eeec117d59dfe1378a5b7d9ebd330c977f2b7e2ad0f7bf2b212ab0342cfe2388",
+  "eventCount": 610,
+  "batchCount": 8,
   "files": {
     "current": "current.json",
     "source": "source.json",
