@@ -561,7 +561,11 @@ describe("renderApp", () => {
     expect(root.querySelector(".feed-status")!.textContent).toContain("Показано 0 из 2");
     mounted.update({ ...checked, status: { kind: "error", message: "Не удалось обновить", checkedAt: "10.09.2026, 11:45" } });
     expect(root.querySelector(".status-copy strong")!.textContent).toBe("Не удалось обновить");
-    expect(root.querySelector(".status-copy")!.textContent).toContain("Проверено 10.09.2026, 11:45");
+    expect(root.querySelector(".status-copy")!.textContent).toContain("Последняя попытка 10.09.2026, 11:45");
+    expect(root.querySelector(".status-copy")!.textContent).not.toContain("Проверено");
+    mounted.update({ ...checked, status: { kind: "error", message: "Не удалось обновить" } });
+    expect(root.querySelector(".status-copy")!.textContent).not.toContain("Ещё не проверено");
+    expect(root.querySelector(".status-copy")!.textContent).not.toContain("Проверено");
   });
 
   it("mounts one stable shell and updates dependent regions without replacing it", () => {

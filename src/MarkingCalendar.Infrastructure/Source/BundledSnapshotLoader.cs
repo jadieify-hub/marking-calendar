@@ -3,13 +3,14 @@ using MarkingCalendar.Core.Changes;
 using MarkingCalendar.Core.Events;
 using MarkingCalendar.Core.Groups;
 using MarkingCalendar.Core.Snapshots;
+using MarkingCalendar.Infrastructure.Diagnostics;
 using MarkingCalendar.Infrastructure.Storage;
 
 namespace MarkingCalendar.Infrastructure.Source;
 
-public sealed class BundledSnapshotLoader(IEventNormalizer normalizer)
+public sealed class BundledSnapshotLoader(IEventNormalizer normalizer, IAppLogger? logger = null)
 {
-    private readonly CalendarPayloadParser _parser = new(normalizer ?? throw new ArgumentNullException(nameof(normalizer)));
+    private readonly CalendarPayloadParser _parser = new(normalizer ?? throw new ArgumentNullException(nameof(normalizer)), logger);
 
     public async Task<CalendarSnapshot> LoadAsync(
         Stream source,

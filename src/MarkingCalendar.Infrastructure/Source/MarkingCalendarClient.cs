@@ -1,5 +1,6 @@
 using MarkingCalendar.Core.Events;
 using MarkingCalendar.Core.Snapshots;
+using MarkingCalendar.Infrastructure.Diagnostics;
 using System.Text;
 
 namespace MarkingCalendar.Infrastructure.Source;
@@ -9,12 +10,13 @@ public sealed class MarkingCalendarClient(
     IEventNormalizer normalizer,
     TimeProvider timeProvider,
     string version = "0.1.6",
-    Uri? endpoint = null) : IRawCalendarSource
+    Uri? endpoint = null,
+    IAppLogger? logger = null) : IRawCalendarSource
 {
     public static Uri Endpoint { get; } = new("https://xn--80ajghhoc2aj1c8b.xn--p1ai/bitrix/services/main/ajax.php?mode=class&c=dev%3AmarkingCalendar&action=getSheduleList");
 
     private readonly HttpClient _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-    private readonly CalendarPayloadParser _parser = new(normalizer ?? throw new ArgumentNullException(nameof(normalizer)));
+    private readonly CalendarPayloadParser _parser = new(normalizer ?? throw new ArgumentNullException(nameof(normalizer)), logger);
     private readonly TimeProvider _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     private readonly string _version = string.IsNullOrWhiteSpace(version) ? "0.1.6" : version;
     private readonly Uri _endpoint = endpoint ?? Endpoint;

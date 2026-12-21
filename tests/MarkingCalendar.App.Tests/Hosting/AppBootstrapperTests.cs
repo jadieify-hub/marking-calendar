@@ -211,7 +211,7 @@ public sealed class AppBootstrapperTests
     }
 
     [Fact]
-    public async Task RefreshAsync_RecordsSuccessfulCheckWithoutChangingSnapshotDate_AndKeepsItOnFailure()
+    public async Task RefreshAsync_RecordsAttemptTimeOnSuccessAndFailureWithoutChangingSnapshotDate()
     {
         var source = new FixedSource();
         await using var fixture = await Fixture.CreateAsync(source);
@@ -227,13 +227,49 @@ public sealed class AppBootstrapperTests
         Assert.NotNull(unchanged.CheckedAt);
         Assert.NotEqual("01.01.2000, 00:00", unchanged.CheckedAt);
         Assert.Equal(Snapshot(moved: true).RetrievedAt, fixture.Read<CalendarSnapshot>("_snapshot").RetrievedAt);
+        fixture.Set("_status", unchanged with { CheckedAt = "01.01.2000, 00:00" });
         source.Fail = true;
 
         await fixture.RefreshAsync();
 
         var failed = fixture.Read<AppStatusViewModel>("_status");
         Assert.Equal("error", failed.Kind);
-        Assert.Equal(unchanged.CheckedAt, failed.CheckedAt);
+        Assert.NotNull(failed.CheckedAt);
+        Assert.NotEqual("01.01.2000, 00:00", failed.CheckedAt);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_RecordsAttemptTimeWhenFirstUpdateFails()
+    {
+        var source = new FixedSource { Fail = true };
+        await using var fixture = await Fixture.CreateAsync(source);
+
+        await fixture.RefreshAsync();
+
+        var failed = fixture.Read<AppStatusViewModel>("_status");
+        Assert.Equal("error", failed.Kind);
+        Assert.NotNull(failed.CheckedAt);
+    }
+
+    [Theory]
+    [InlineData(true, "Открыта встроенная версия")]
+    [InlineData(false, "Открыта резервная копия от 02.09.2026, 10:00")]
+    public async Task RefreshAsync_FailedOrRejectedUpdateWithFallbackReportsErrorAndKeepsFallbackMessage(
+        bool sourceFails,
+        string fallbackMessage)
+    {
+        ICalendarSource source = sourceFails ? new FixedSource { Fail = true } : new RejectingSource();
+        await using var fixture = await Fixture.CreateAsync(source);
+        var fallback = new AppStatusViewModel("ready", fallbackMessage);
+        fixture.Set("_fallbackStatus", fallback);
+        fixture.Set("_status", fallback);
+
+        await fixture.RefreshAsync();
+
+        var failed = fixture.Read<AppStatusViewModel>("_status");
+        Assert.Equal("error", failed.Kind);
+        Assert.Equal(fallbackMessage, failed.Message);
+        Assert.NotNull(failed.CheckedAt);
     }
 
     [Fact]
@@ -337,6 +373,15 @@ public sealed class AppBootstrapperTests
         public Task<CalendarSnapshot> FetchAsync(CancellationToken cancellationToken) => Fail
             ? throw new HttpRequestException("offline")
             : Task.FromResult(Snapshot(moved: true));
+    }
+
+    private sealed class RejectingSource : ICalendarSource
+    {
+        public Task<CalendarSnapshot> FetchAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(CalendarSnapshot.Create(
+                DateTimeOffset.UnixEpoch,
+                new Uri("https://example.test/calendar"),
+                []));
     }
 
     private sealed class PausedSource(bool skipFirst = false) : ICalendarSource

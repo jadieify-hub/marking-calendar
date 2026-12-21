@@ -21,6 +21,7 @@ namespace MarkingCalendar.App.Hosting;
 
 public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDisposable
 {
+    private static readonly CultureInfo RussianCulture = CultureInfo.GetCultureInfo("ru-RU");
     private readonly MainWindow _window = window ?? throw new ArgumentNullException(nameof(window));
     private readonly IAppLogger _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     private readonly HttpClient _httpClient = new();
@@ -108,7 +109,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         {
             SnapshotOrigin.Archive => new AppStatusViewModel(
                 "ready",
-                $"Открыта резервная копия от {recovery.Snapshot.RetrievedAt.ToString("dd.MM.yyyy, HH:mm", CultureInfo.GetCultureInfo("ru-RU"))}"),
+                $"Открыта резервная копия от {FormatTime(recovery.Snapshot.RetrievedAt)}"),
             SnapshotOrigin.Bundled => new AppStatusViewModel("ready", "Открыта встроенная версия"),
             _ => null
         };
@@ -145,7 +146,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         _viewModelFactory = new AppViewModelFactory(summaryFactory, TimeProvider.System);
         _updatePresentationPolicy = new UpdatePresentationPolicy(summaryFactory, TimeProvider.System);
         _updateService = new CalendarUpdateService(
-            new MarkingCalendarClient(_httpClient, normalizer, TimeProvider.System, ProductInfo.Version),
+            new MarkingCalendarClient(_httpClient, normalizer, TimeProvider.System, ProductInfo.Version, logger: _logger),
             _store,
             diffEngine,
             TimeProvider.System,
@@ -272,7 +273,10 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         catch (Exception error)
         {
             _logger.Log(AppLogLevel.Error, "calendar-refresh", "Не удалось завершить проверку календаря.", error);
-            _status = new AppStatusViewModel("error", "Не удалось завершить проверку. Открыта сохранённая версия", _status.CheckedAt);
+            _status = new AppStatusViewModel(
+                "error",
+                "Не удалось завершить проверку. Открыта сохранённая версия",
+                FormatTime(DateTimeOffset.Now));
             try
             {
                 await SendStateAsync().ConfigureAwait(false);
@@ -335,14 +339,16 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         {
             CalendarUpdateStatus.NoChanges => new AppStatusViewModel("ready", "Данные актуальны"),
             CalendarUpdateStatus.Updated => new AppStatusViewModel("updated", "Календарь обновлён"),
-            CalendarUpdateStatus.Rejected => _fallbackStatus ?? new AppStatusViewModel("error", "Обновление отклонено"),
-            CalendarUpdateStatus.Failed => _fallbackStatus ?? new AppStatusViewModel("error", "Не удалось обновить"),
+            CalendarUpdateStatus.Rejected => _fallbackStatus is null
+                ? new AppStatusViewModel("error", "Обновление отклонено")
+                : _fallbackStatus with { Kind = "error" },
+            CalendarUpdateStatus.Failed => _fallbackStatus is null
+                ? new AppStatusViewModel("error", "Не удалось обновить")
+                : _fallbackStatus with { Kind = "error" },
             _ => new AppStatusViewModel("ready", result.UserMessage)
         }) with
         {
-            CheckedAt = result.Status is CalendarUpdateStatus.NoChanges or CalendarUpdateStatus.Updated
-                ? DateTimeOffset.Now.ToString("dd.MM.yyyy, HH:mm", CultureInfo.GetCultureInfo("ru-RU"))
-                : _status.CheckedAt
+            CheckedAt = FormatTime(DateTimeOffset.Now)
         };
         if (result.Status is CalendarUpdateStatus.NoChanges or CalendarUpdateStatus.Updated)
         {
@@ -683,7 +689,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         _ = SendStateAsync();
     }
 
-    private static async Task<CalendarSnapshot> LoadBundledAsync(
+    private async Task<CalendarSnapshot> LoadBundledAsync(
         IEventNormalizer normalizer,
         CancellationToken cancellationToken)
     {
@@ -693,7 +699,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         await using var metadata = Assembly.GetExecutingAssembly()
             .GetManifestResourceStream("MarkingCalendar.Resources.bundled-metadata.json")
             ?? throw new FileNotFoundException("Метаданные встроенного снимка календаря не найдены.");
-        return await new BundledSnapshotLoader(normalizer).LoadAsync(
+        return await new BundledSnapshotLoader(normalizer, _logger).LoadAsync(
             stream,
             metadata,
             cancellationToken).ConfigureAwait(false);
@@ -748,6 +754,8 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             return null;
         }
     }
+
+    private static string FormatTime(DateTimeOffset time) => time.ToString("dd.MM.yyyy, HH:mm", RussianCulture);
 
     // A map saved from the public history can be older than the one bundled with a fresh release.
     private static GroupMap NewerGroupMap(GroupMap? saved, GroupMap bundled) =>

@@ -619,8 +619,9 @@ class TimelineRenderer implements MountedApp {
     const status = required(this.root.querySelector<HTMLElement>(".status"));
     required(status.querySelector<HTMLElement>("strong")).textContent = model.status.message;
     required(status.querySelector<HTMLElement>(".status-updated-at")).textContent = `Данные от ${model.updatedAt}`;
-    required(status.querySelector<HTMLElement>(".status-checked-at")).textContent = model.status.checkedAt
-      ? `Проверено ${model.status.checkedAt}` : "Ещё не проверено";
+    required(status.querySelector<HTMLElement>(".status-checked-at")).textContent = model.status.kind === "error"
+      ? (model.status.checkedAt ? `Последняя попытка ${model.status.checkedAt}` : "Последняя попытка не удалась")
+      : (model.status.checkedAt ? `Проверено ${model.status.checkedAt}` : "Ещё не проверено");
     required(status.querySelector<HTMLElement>(".status-dot")).dataset.kind = model.status.kind;
     required(this.root.querySelector<HTMLElement>(".history-badge")).textContent = model.history.unreadCount > 0 ? String(model.history.unreadCount) : "";
     this.renderThemePicker();

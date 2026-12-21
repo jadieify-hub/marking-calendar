@@ -2,6 +2,7 @@ using System.Reflection;
 using MarkingCalendar.Core.Changes;
 using MarkingCalendar.Core.Events;
 using MarkingCalendar.Core.Snapshots;
+using MarkingCalendar.Infrastructure.Diagnostics;
 using MarkingCalendar.Infrastructure.Source;
 using MarkingCalendar.Infrastructure.Storage;
 
@@ -60,15 +61,18 @@ public static class Program
         try
         {
             var assembly = typeof(Program).Assembly;
+            IAppLogger? logger = check.DryRun
+                ? null
+                : new FileAppLogger(new AppPaths(check.DataDirectory, AppStorageLayout.Flat), TimeProvider.System);
             await using var source = OpenResource(assembly, "MarkingCalendar.Resources.bundled-source.json");
             await using var metadata = OpenResource(assembly, "MarkingCalendar.Resources.bundled-metadata.json");
-            var bundled = await new BundledSnapshotLoader(new EventNormalizer())
+            var bundled = await new BundledSnapshotLoader(new EventNormalizer(), logger)
                 .LoadAsync(source, metadata, CancellationToken.None)
                 .ConfigureAwait(false);
             using var httpClient = new HttpClient();
             var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.1.6";
             var runner = new HistoryRunner(
-                new MarkingCalendarClient(httpClient, new EventNormalizer(), TimeProvider.System, version, check.SourceUrl),
+                new MarkingCalendarClient(httpClient, new EventNormalizer(), TimeProvider.System, version, check.SourceUrl, logger),
                 bundled,
                 new SnapshotValidator(),
                 new EventDiffEngine(),
