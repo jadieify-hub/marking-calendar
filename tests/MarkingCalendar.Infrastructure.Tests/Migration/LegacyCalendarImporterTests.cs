@@ -40,6 +40,57 @@ public sealed class LegacyCalendarImporterTests
     }
 
     [Fact]
+    public async Task ImportOnceAsync_LockedHistoryResumesAfterCalendarWasUpdated()
+    {
+        using var temp = new TemporaryDirectories();
+        var paths = new AppPaths(temp.Current);
+        var historyPath = Path.Combine(temp.Legacy, "change-history.json");
+        await File.WriteAllTextAsync(Path.Combine(temp.Legacy, "calendar-data.js"), ValidCalendar);
+        var original = ReadFixture("legacy-change-history.json");
+        await File.WriteAllTextAsync(historyPath, original);
+        using var store = new CalendarStore(paths, new SnapshotValidator(), new AtomicFileWriter());
+        var importer = new LegacyCalendarImporter(temp.Legacy, paths, store, new EventNormalizer());
+        using (File.Open(historyPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(LegacyImportStatus.Failed, (await importer.ImportOnceAsync(CancellationToken.None)).Status);
+            Assert.False(File.Exists(paths.MigrationMarker));
+        }
+
+        Assert.NotNull(await store.LoadCurrentAsync(CancellationToken.None));
+        var newer = CalendarSnapshot.Create(DateTimeOffset.UtcNow, new Uri("https://example.test/"),
+            [new EventNormalizer().Normalize(new SourceEvent("01.01.2027", null, "", "Новая", "Тип", "Старт", "", null))]);
+        await store.SaveValidatedAsync(newer, CancellationToken.None);
+        Assert.Equal(LegacyImportStatus.Imported, (await importer.ImportOnceAsync(CancellationToken.None)).Status);
+        Assert.Equal(LegacyImportStatus.AlreadyImported, (await importer.ImportOnceAsync(CancellationToken.None)).Status);
+        Assert.Equal(newer, await store.LoadCurrentAsync(CancellationToken.None));
+        Assert.Single((await store.LoadHistoryAsync(CancellationToken.None)).Batches);
+        Assert.Equal(original, await File.ReadAllTextAsync(historyPath));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImportOnceAsync_OnlyResumesMatchingUnfinishedProfile(bool interrupted)
+    {
+        using var temp = new TemporaryDirectories();
+        var paths = new AppPaths(temp.Current);
+        var calendarPath = Path.Combine(temp.Legacy, "calendar-data.js");
+        await File.WriteAllTextAsync(calendarPath, ValidCalendar);
+        using var store = new CalendarStore(paths, new SnapshotValidator(), new AtomicFileWriter());
+        var importer = new LegacyCalendarImporter(temp.Legacy, paths, store, new EventNormalizer());
+        await importer.ImportOnceAsync(CancellationToken.None);
+        File.Delete(paths.MigrationMarker);
+        var original = await File.ReadAllBytesAsync(paths.CurrentSnapshot);
+        if (!interrupted) await new AppStateStore(paths, new AtomicFileWriter()).SaveAsync(AppState.Initial.WithTheme("dark"), CancellationToken.None);
+        await File.WriteAllTextAsync(Path.Combine(temp.Legacy, "change-history.json"), ReadFixture("legacy-change-history.json"));
+
+        var result = await importer.ImportOnceAsync(CancellationToken.None);
+        Assert.Equal(interrupted ? LegacyImportStatus.Imported : LegacyImportStatus.ExistingData, result.Status);
+        Assert.Equal(interrupted ? 1 : 0, (await store.LoadHistoryAsync(CancellationToken.None)).Batches.Count);
+        Assert.Equal(original, await File.ReadAllBytesAsync(paths.CurrentSnapshot));
+    }
+
+    [Fact]
     public async Task ImportOnceAsync_ImportsValidHistoryBatchesAndSkipsRejectedBatch()
     {
         using var temp = new TemporaryDirectories();

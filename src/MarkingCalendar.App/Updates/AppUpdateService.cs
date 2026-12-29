@@ -32,7 +32,9 @@ public sealed class AppUpdateService(
     private readonly IAppUpdateSource _source = source ?? throw new ArgumentNullException(nameof(source));
     private readonly IAppLogger? _logger = logger;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _gate = new();
+    private CancellationTokenSource? _active;
+    private volatile bool _disposed;
     private AppUpdateRelease? _downloadedRelease;
 
     public AppUpdateState State { get; private set; } = AppUpdateState.Initial;
@@ -40,11 +42,17 @@ public sealed class AppUpdateService(
 
     public async Task CheckAndDownloadAsync(CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var check = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lock (_gate)
+        {
+            if (_disposed || _active is not null) return;
+            _active = check;
+        }
         try
         {
             Publish(new AppUpdateState(AppUpdateStage.Checking, "Проверка обновления приложения…"));
-            var release = await _source.CheckAsync(cancellationToken).ConfigureAwait(false);
+            var release = await _source.CheckAsync(check.Token).ConfigureAwait(false);
+            check.Token.ThrowIfCancellationRequested();
             if (release is null)
             {
                 _logger?.Log(AppLogLevel.Info, "app-update", "Проверка обновлений завершена: обновлений нет.");
@@ -60,7 +68,8 @@ public sealed class AppUpdateService(
                     "Загрузка обновления…",
                     value,
                     release.Version)));
-            await _source.DownloadAsync(release, progress, cancellationToken).ConfigureAwait(false);
+            await _source.DownloadAsync(release, progress, check.Token).ConfigureAwait(false);
+            check.Token.ThrowIfCancellationRequested();
             _downloadedRelease = release;
             _logger?.Log(AppLogLevel.Info, "app-update", $"Проверка обновлений завершена: загружена версия {release.Version}.");
             Publish(new AppUpdateState(
@@ -69,9 +78,9 @@ public sealed class AppUpdateService(
                 100,
                 release.Version));
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (check.IsCancellationRequested)
         {
-            throw;
+            cancellationToken.ThrowIfCancellationRequested();
         }
         catch (AppUpdateUnavailableException)
         {
@@ -88,20 +97,21 @@ public sealed class AppUpdateService(
         }
         finally
         {
-            _gate.Release();
+            lock (_gate) _active = null;
         }
     }
 
     public bool ApplyAndRestart()
     {
-        if (_downloadedRelease is null || State.Stage != AppUpdateStage.ReadyToRestart)
+        if (_disposed || State.Stage != AppUpdateStage.ReadyToRestart
+            || Interlocked.Exchange(ref _downloadedRelease, null) is not { } release)
         {
             return false;
         }
 
         try
         {
-            _source.ApplyAndRestart(_downloadedRelease);
+            _source.ApplyAndRestart(release);
             return true;
         }
         catch (Exception error)
@@ -114,11 +124,20 @@ public sealed class AppUpdateService(
 
     private void Publish(AppUpdateState state)
     {
+        if (_disposed) return;
         State = state;
         StateChanged?.Invoke(this, state);
     }
 
-    public void Dispose() => _gate.Dispose();
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _active?.Cancel();
+        }
+    }
 
     private sealed class CoalescingProgress(TimeProvider timeProvider, Action<int> callback) : IProgress<int>
     {

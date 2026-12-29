@@ -31,26 +31,8 @@ public sealed partial class EventNormalizer : IEventNormalizer
         var period = Decode(source.Period);
         var description = Decode(source.Description);
         var url = ParseUrl(source.Url);
-        var canonical = string.Join('|',
-            start?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "",
-            end?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "",
-            period,
-            group,
-            type,
-            stage,
-            description,
-            url?.AbsoluteUri ?? "");
-
-        return new CalendarEvent(
-            EventId.FromCanonicalContent(canonical),
-            start,
-            end,
-            period,
-            group,
-            type,
-            stage,
-            description,
-            url);
+        var item = new CalendarEvent(string.Empty, start, end, period, group, type, stage, description, url);
+        return item with { Id = item.ComputeId() };
     }
 
     private static string Decode(string? value)

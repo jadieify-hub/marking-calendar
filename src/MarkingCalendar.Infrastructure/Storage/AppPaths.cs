@@ -38,6 +38,20 @@ public sealed class AppPaths
         "KRS",
         "MarkingCalendar"));
 
+    public FileStream? TryAcquireProfile()
+    {
+        Directory.CreateDirectory(RootDirectory);
+        try
+        {
+            return new FileStream(Path.Combine(RootDirectory, "app.lock"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 11)
+        {
+            return null;
+        }
+    }
+
     public void EnsureCreated()
     {
         Directory.CreateDirectory(RootDirectory);

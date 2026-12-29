@@ -36,7 +36,7 @@ public sealed class SnapshotRecoveryServiceTests
         CalendarSnapshot.Create(
             new DateTimeOffset(2026, 9, 2, 10, minute, 0, TimeSpan.FromHours(3)),
             new Uri("https://example.test/source"),
-            [calendarEvent]);
+            [calendarEvent with { Id = calendarEvent.ComputeId() }]);
 
     private static CalendarEvent Event(string id, int day)
     {

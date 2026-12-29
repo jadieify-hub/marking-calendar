@@ -21,7 +21,7 @@ public sealed record AppState(
     IReadOnlyList<string> ProcessedGroupRenameBatchIds = null!)
 {
     private static readonly HashSet<string> KnownRoles = ["retail", "producer", "wholesale"];
-    public static AppState Initial { get; } = new(6, [], [], "auto", true, null, [], [], [], new Dictionary<string, bool>(), false, true);
+    public static AppState Initial { get; } = new(6, [], [], "auto", true, null, [], [], [], new Dictionary<string, bool>(), false, true, []);
 
     public AppState WithSeen(IEnumerable<string> batchIds) => Normalize(this with
     {

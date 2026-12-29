@@ -8,56 +8,46 @@ public static class ChangeHistoryMerger
     {
         ArgumentNullException.ThrowIfNull(local);
         ArgumentNullException.ThrowIfNull(shared);
-        var publicById = shared.Batches
-            .GroupBy(batch => batch.Id, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
-        var graph = BuildGraph(publicById.Values);
-        var retainedLocal = local.Batches.Where(batch =>
-            !publicById.ContainsKey(batch.Id)
-            && !CoveredByPublicPath(batch, graph));
-        var merged = publicById.Values
-            .Concat(retainedLocal)
-            .OrderByDescending(batch => batch.CheckedAt)
-            .ThenBy(batch => batch.Id, StringComparer.Ordinal)
-            .Take(BatchLimit)
-            .ToArray();
-        return new ChangeHistory(merged);
-    }
-
-    private static Dictionary<string, HashSet<string>> BuildGraph(IEnumerable<ChangeBatch> batches)
-    {
-        var graph = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        foreach (var batch in batches)
+        var timeline = shared.Batches.DistinctBy(batch => batch.Id, StringComparer.Ordinal)
+            .OrderByDescending(batch => batch.CheckedAt).Reverse().ToArray();
+        var positions = timeline.Select((batch, index) => (batch.Id, index))
+            .ToDictionary(item => item.Id, item => item.index, StringComparer.Ordinal);
+        var pendingIds = local.Batches.Select(batch => batch.Id).ToHashSet(StringComparer.Ordinal);
+        var arrivals = new Dictionary<string, ChangeBatch>(StringComparer.Ordinal);
+        var merged = new List<ChangeBatch>();
+        var next = 0;
+        foreach (var batch in local.Batches.OrderByDescending(item => item.CheckedAt).Reverse())
         {
-            if (string.IsNullOrWhiteSpace(batch.PreviousSnapshotId) || string.IsNullOrWhiteSpace(batch.CurrentSnapshotId)) continue;
-            if (!graph.TryGetValue(batch.PreviousSnapshotId, out var targets))
-            {
-                targets = new HashSet<string>(StringComparer.Ordinal);
-                graph.Add(batch.PreviousSnapshotId, targets);
-            }
-
-            targets.Add(batch.CurrentSnapshotId);
+            pendingIds.Remove(batch.Id);
+            if (!positions.TryGetValue(batch.Id, out var match)) match = FindPublicArrival(batch);
+            if (match < 0) merged.Add(batch);
+            // Общие записи задают порядок двух журналов даже при совпадающем времени.
+            while (next <= match) merged.Add(timeline[next++]);
+            if (batch.CurrentSnapshotId is not null)
+                arrivals[batch.CurrentSnapshotId] = match < 0 ? batch : timeline[match];
         }
+        merged.AddRange(timeline.Skip(next));
+        merged.Reverse();
+        return new ChangeHistory(merged.OrderByDescending(batch => batch.CheckedAt).Take(BatchLimit).ToArray());
 
-        return graph;
-    }
-
-    private static bool CoveredByPublicPath(ChangeBatch batch, Dictionary<string, HashSet<string>> graph)
-    {
-        if (string.IsNullOrWhiteSpace(batch.PreviousSnapshotId) || string.IsNullOrWhiteSpace(batch.CurrentSnapshotId)) return false;
-        var pending = new Queue<string>();
-        var visited = new HashSet<string>(StringComparer.Ordinal) { batch.PreviousSnapshotId };
-        pending.Enqueue(batch.PreviousSnapshotId);
-        while (pending.TryDequeue(out var current))
+        int FindPublicArrival(ChangeBatch batch)
         {
-            if (!graph.TryGetValue(current, out var targets)) continue;
-            foreach (var target in targets)
+            if (string.IsNullOrWhiteSpace(batch.PreviousSnapshotId) || string.IsNullOrWhiteSpace(batch.CurrentSnapshotId)) return -1;
+            arrivals.TryGetValue(batch.PreviousSnapshotId, out var arrival);
+            var start = arrival is not null && positions.TryGetValue(arrival.Id, out var index) ? index + 1 : 0;
+            var reachable = new HashSet<string>(StringComparer.Ordinal) { batch.PreviousSnapshotId };
+            for (var i = start; i < timeline.Length; i++)
             {
-                if (target.Equals(batch.CurrentSnapshotId, StringComparison.Ordinal)) return true;
-                if (visited.Add(target)) pending.Enqueue(target);
+                var edge = timeline[i];
+                // Не пересекаем следующий общий переход или последующий возврат в исходный снимок.
+                if (pendingIds.Contains(edge.Id)) break;
+                if (start == 0 && arrival is not null && edge.CheckedAt <= arrival.CheckedAt) continue;
+                if (edge.CurrentSnapshotId == batch.PreviousSnapshotId && edge.CheckedAt > batch.CheckedAt) break;
+                if (edge.PreviousSnapshotId is null || edge.CurrentSnapshotId is null || !reachable.Contains(edge.PreviousSnapshotId)) continue;
+                if (edge.CurrentSnapshotId == batch.CurrentSnapshotId) return i;
+                reachable.Add(edge.CurrentSnapshotId);
             }
+            return -1;
         }
-
-        return false;
     }
 }

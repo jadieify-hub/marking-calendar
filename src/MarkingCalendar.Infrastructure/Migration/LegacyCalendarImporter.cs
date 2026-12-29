@@ -38,12 +38,7 @@ public sealed class LegacyCalendarImporter(
             return new LegacyImportResult(LegacyImportStatus.NotFound, "Данные прежней версии не найдены.");
         }
 
-        if (await _store.LoadCurrentAsync(cancellationToken).ConfigureAwait(false) is not null)
-        {
-            await WriteMarkerAsync("existing-data", cancellationToken).ConfigureAwait(false);
-            return new LegacyImportResult(LegacyImportStatus.ExistingData, "Текущее хранилище уже содержит календарь.");
-        }
-
+        var pendingPath = _currentPaths.MigrationMarker + ".pending";
         string? script = null;
         try
         {
@@ -65,19 +60,36 @@ public sealed class LegacyCalendarImporter(
                 ? source
                 : MarkingCalendarClient.Endpoint;
             var snapshot = CalendarSnapshot.Create(retrievedAt, sourceUrl, events);
-            var saved = await _store.SaveValidatedAsync(snapshot, cancellationToken).ConfigureAwait(false);
-            if (!saved.Saved)
+            var current = await _store.LoadCurrentAsync(cancellationToken).ConfigureAwait(false);
+            var pending = File.Exists(pendingPath)
+                ? await File.ReadAllTextAsync(pendingPath, cancellationToken).ConfigureAwait(false)
+                : null;
+            // До появления отметки о начале переноса мог остаться только снимок без профиля.
+            var interrupted = current?.Id == snapshot.Id && current.SourceUrl == snapshot.SourceUrl
+                && !File.Exists(_currentPaths.StateFile);
+            if (current is not null && pending != snapshot.Id && !interrupted)
             {
-                var message = string.Join(' ', saved.Validation.Errors.Select(error => error.Message));
-                _logger?.Log(AppLogLevel.Warning, "legacy-import", $"Данные прежней версии отклонены: {message}");
-                await SaveRejectedAsync(script, cancellationToken).ConfigureAwait(false);
-                return new LegacyImportResult(
-                    LegacyImportStatus.Rejected,
-                    message);
+                await WriteMarkerAsync("existing-data", cancellationToken).ConfigureAwait(false);
+                return new LegacyImportResult(LegacyImportStatus.ExistingData, "Текущее хранилище уже содержит календарь.");
+            }
+
+            await new AtomicFileWriter().WriteTextAsync(pendingPath, snapshot.Id, cancellationToken).ConfigureAwait(false);
+            if (current is null)
+            {
+                var saved = await _store.SaveValidatedAsync(snapshot, cancellationToken).ConfigureAwait(false);
+                if (!saved.Saved)
+                {
+                    File.Delete(pendingPath);
+                    var message = string.Join(' ', saved.Validation.Errors.Select(error => error.Message));
+                    _logger?.Log(AppLogLevel.Warning, "legacy-import", $"Данные прежней версии отклонены: {message}");
+                    await SaveRejectedAsync(script, cancellationToken).ConfigureAwait(false);
+                    return new LegacyImportResult(LegacyImportStatus.Rejected, message);
+                }
             }
 
             var importedHistory = await ImportHistoryAsync(cancellationToken).ConfigureAwait(false);
             await WriteMarkerAsync(snapshot.Id, cancellationToken).ConfigureAwait(false);
+            File.Delete(pendingPath);
             var importMessage = $"Импортировано событий: {events.Length}; пакетов истории: {importedHistory}.";
             _logger?.Log(AppLogLevel.Info, "legacy-import", importMessage);
             return new LegacyImportResult(LegacyImportStatus.Imported, importMessage);
@@ -110,20 +122,13 @@ public sealed class LegacyCalendarImporter(
     private async Task<int> ImportHistoryAsync(CancellationToken cancellationToken)
     {
         var historyPath = Path.Combine(_legacyDirectory, "change-history.json");
-        if (!File.Exists(historyPath)) return 0;
-
         string json;
         try
         {
             json = await File.ReadAllTextAsync(historyPath, cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (FileNotFoundException)
         {
-            throw;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            _logger?.Log(AppLogLevel.Warning, "legacy-import", "Не удалось прочитать историю прежней версии.", error);
             return 0;
         }
 

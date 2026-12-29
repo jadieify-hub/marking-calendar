@@ -19,7 +19,7 @@ try {
     $smallPayload = Join-Path $testRoot 'small.json'
     [System.IO.File]::WriteAllText(
         $smallPayload,
-        '{"data":{"items":[{"date_start":"01.09.2026"}]}}',
+        '{"data":{"items":[{"date_start":"01.09.2026","tg_name":"Тест","event":"Тип","stage":"Старт"}]}}',
         [System.Text.UTF8Encoding]::new($false))
 
     $rejected = $false
@@ -35,8 +35,38 @@ try {
 
     & $refreshScript -SourcePath $bundledSource -ValidateOnly
 
-    $sourcePayload = [System.IO.File]::ReadAllText($bundledSource, [System.Text.Encoding]::UTF8)
-    $eventCount = @(($sourcePayload | ConvertFrom-Json).data.items).Count
+    $items = @(1..100 | ForEach-Object {
+        @{ date_start = '01.09.2026'; tg_name = "Группа $_"; event = 'Тип'; stage = 'Старт' }
+    })
+    $sourcePayload = @{ data = @{ items = $items + $items[0] + @{ date_start = ''; date_end = '' } } } | ConvertTo-Json -Depth 5
+    $local = @{
+        SourcePath = Join-Path $testRoot 'source.json'
+        DestinationPath = Join-Path $outputRoot 'local.json'
+        MetadataPath = Join-Path $outputRoot 'local-metadata.json'
+        GroupsDestinationPath = Join-Path $outputRoot 'local-groups.json'
+    }
+    [System.IO.File]::WriteAllText($local.SourcePath, $sourcePayload)
+    & $refreshScript @local
+    $verified = Get-Content -Raw -LiteralPath $local.MetadataPath | ConvertFrom-Json
+    if ($verified.itemCount -ne 100) { throw 'Дубль и строка без дат попали в число событий.' }
+    $original = [System.IO.File]::ReadAllText($local.DestinationPath)
+    foreach ($case in 'invalid-date', 'write-failure') {
+        $blocked = $null
+        if ($case -eq 'invalid-date') {
+            [System.IO.File]::WriteAllText($local.SourcePath, $sourcePayload.Replace('01.09.2026', '31.02.2026'))
+        }
+        else {
+            [System.IO.File]::WriteAllText($local.SourcePath, $sourcePayload.Replace('Старт', 'Изменено'))
+            $blocked = [System.IO.File]::Open($local.MetadataPath, 'Open', 'Read', 'None')
+        }
+        $rejected = $false
+        try { & $refreshScript @local }
+        catch { $rejected = $true }
+        finally { if ($blocked) { $blocked.Dispose() } }
+        if (-not $rejected -or [System.IO.File]::ReadAllText($local.DestinationPath) -cne $original) {
+            throw "Ошибочный комплект заменил исправный снимок: $case"
+        }
+    }
     [System.IO.File]::WriteAllText((Join-Path $publicRoot 'source.json'), $sourcePayload, [System.Text.UTF8Encoding]::new($false))
     [System.IO.File]::WriteAllText((Join-Path $historyRoot 'changes.json'), '{"batches":[]}', [System.Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\groups\groups.json') -Destination (Join-Path $publicRoot 'groups.json')
@@ -44,12 +74,12 @@ try {
         (Join-Path $repoRoot 'src\MarkingCalendar.App\Resources\bundled-products.json'),
         [System.Text.Encoding]::UTF8)
     [System.IO.File]::WriteAllText((Join-Path $publicRoot 'products.json'), $productsPayload, [System.Text.UTF8Encoding]::new($false))
-    $generatedAt = [DateTimeOffset]'2026-09-01T09:00:00Z'
+    $generatedAt = [DateTimeOffset]'2026-09-01T09:00:00.6823185Z'
     $manifest = [ordered]@{
         schemaVersion = 1
         generatedAt = $generatedAt.ToString('o')
-        snapshotId = 'fixture'
-        eventCount = $eventCount
+        snapshotId = $verified.snapshotId
+        eventCount = 100
         batchCount = 0
         groupsUrl = 'groups.json'
         files = [ordered]@{
@@ -136,12 +166,20 @@ try {
         throw 'В метаданные не перенесено время публичного манифеста.'
     }
 
+    $manifestPath = Join-Path $publicRoot 'manifest.json'
+    [System.IO.File]::WriteAllText($manifestPath, $manifest.Replace($verified.snapshotId, 'wrong-id'))
+    $wrongIdRejected = $false
+    try { & $refreshScript -FromPublic -PublicDataPath $publicRoot -ReferenceTime $generatedAt -ValidateOnly }
+    catch { $wrongIdRejected = $_.Exception.Message -match 'идентификатор' }
+    if (-not $wrongIdRejected) { throw 'Нельзя принимать другой снимок с тем же числом событий.' }
+    [System.IO.File]::WriteAllText($manifestPath, $manifest)
+
     $staleRejected = $false
     try {
         & $refreshScript `
             -FromPublic `
             -PublicDataPath $publicRoot `
-            -ReferenceTime $generatedAt.AddDays(7).AddSeconds(1) `
+            -ReferenceTime $generatedAt.AddDays(7).AddTicks(1) `
             -ValidateOnly
     }
     catch {

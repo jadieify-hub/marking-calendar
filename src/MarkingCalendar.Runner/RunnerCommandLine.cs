@@ -12,6 +12,7 @@ public sealed record CheckCommand(
 
 public sealed record RenderTelegramCommand(string DataDirectory, string BatchId) : RunnerCommand;
 public sealed record ValidateGroupsCommand(string DataDirectory) : RunnerCommand;
+public sealed record PrepareBundledCommand(string DataDirectory, DateTimeOffset RetrievedAt, Uri SourceUrl) : RunnerCommand;
 
 public sealed class RunnerCommandLineException(string message) : Exception(message);
 
@@ -25,6 +26,17 @@ public static class RunnerCommandLine
             throw Usage();
         }
 
+        if (args[0].Equals("prepare-bundled", StringComparison.OrdinalIgnoreCase))
+        {
+            if (args is [_, "--data", var directory, "--retrieved-at", var at, "--source", var url]
+                && !string.IsNullOrWhiteSpace(directory)
+                && DateTimeOffset.TryParse(at, System.Globalization.CultureInfo.InvariantCulture, out var retrievedAt)
+                && Uri.TryCreate(url, UriKind.Absolute, out var source))
+            {
+                return new PrepareBundledCommand(directory, retrievedAt, source);
+            }
+            throw new RunnerCommandLineException("Использование: prepare-bundled --data <каталог> --retrieved-at <время> --source <url>");
+        }
         if (args[0].Equals("render-telegram", StringComparison.OrdinalIgnoreCase))
         {
             return ParseTelegram(args);

@@ -89,14 +89,32 @@ describe("connectBridge", () => {
 
     expect(postMessage).toHaveBeenNthCalledWith(1, { type: "ready" });
     expect(postMessage).toHaveBeenNthCalledWith(2, { type: "refresh" });
-    expect(postMessage).toHaveBeenNthCalledWith(3, { type: "exportCalendar", eventIds: ["one", "two"] });
-    expect(postMessage).toHaveBeenNthCalledWith(4, { type: "printCalendar" });
-    expect(postMessage).toHaveBeenNthCalledWith(5, { type: "saveCalendarPdf" });
+    expect(postMessage).toHaveBeenNthCalledWith(3, { type: "exportCalendar", eventIds: ["one", "two"], requestId: 1 });
+    expect(postMessage).toHaveBeenNthCalledWith(4, { type: "printCalendar", requestId: 2 });
+    expect(postMessage).toHaveBeenNthCalledWith(5, { type: "saveCalendarPdf", requestId: 3 });
     expect(postMessage).toHaveBeenCalledTimes(5);
     expect(receive).toHaveBeenCalledOnce();
     expect(receive).toHaveBeenCalledWith(validModel);
     expect(openChanges).toHaveBeenCalledOnce();
     expect(openChanges).toHaveBeenCalledWith("batch-1");
+  });
+
+  it("pairs replies with the right pending operation even when they arrive in reverse order", async () => {
+    const postMessage = vi.fn();
+    let listener: ((event: { data: unknown }) => void) | undefined;
+    Object.defineProperty(window, "chrome", { configurable: true, value: { webview: {
+      postMessage,
+      addEventListener: (_: "message", handler: (event: { data: unknown }) => void) => { listener = handler; },
+    } } });
+    const bridge = connectBridge(vi.fn());
+    const first = bridge.send({ type: "setGroups", groups: ["обувь"], selectionRevision: 1 });
+    const second = bridge.send({ type: "setTheme", theme: "dark" });
+    const requestId = postMessage.mock.calls[1]![0].requestId;
+    expect(requestId).toBeGreaterThan(0);
+    listener?.({ data: { type: "commandResult", requestId: requestId + 1, ok: true, message: null } });
+    listener?.({ data: { type: "commandResult", requestId, ok: false, message: "Ошибка записи" } });
+    expect(await first).toMatchObject({ ok: false, message: "Ошибка записи" });
+    expect(await second).toMatchObject({ ok: true });
   });
 
   it("uses an explicit development fixture when WebView2 is absent", async () => {

@@ -29,7 +29,7 @@ public sealed class CalendarStore(
         : throw new ArgumentOutOfRangeException(nameof(maxHistoryBatches), "Лимит истории должен быть больше нуля.");
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    public async Task<CalendarSnapshot?> LoadCurrentAsync(CancellationToken cancellationToken)
+    public async Task<CalendarSnapshot?> LoadCurrentAsync(CancellationToken cancellationToken, bool readOnly = false)
     {
         if (!File.Exists(_paths.CurrentSnapshot))
         {
@@ -44,6 +44,7 @@ public sealed class CalendarStore(
         }
         catch (Exception error) when (IsCorruptData(error))
         {
+            if (readOnly) throw new InvalidDataException("Текущий снимок календаря повреждён.", error);
             Quarantine(_paths.CurrentSnapshot, "Текущий снимок календаря повреждён.", error);
             return null;
         }
@@ -133,6 +134,9 @@ public sealed class CalendarStore(
                 return SnapshotSaveResult.Rejected(validation);
             }
 
+            EnsureIntegrity(candidate);
+            if (batch is not null && !batch.HasValidStructure()) throw new InvalidDataException("Пакет изменений повреждён.");
+
             // ponytail: rollback covers write failures, not process termination; use a journal if crash recovery is required.
             ChangeHistory? previousHistory = null;
             if (batch is not null)
@@ -141,7 +145,7 @@ public sealed class CalendarStore(
                 if (!previousHistory.Batches.Any(existing => existing.Id == batch.Id))
                 {
                     var batches = previousHistory.Batches
-                        .Append(batch)
+                        .Prepend(batch)
                         .OrderByDescending(item => item.CheckedAt)
                         .Take(_maxHistoryBatches)
                         .ToArray();
@@ -179,7 +183,14 @@ public sealed class CalendarStore(
                 throw;
             }
 
-            _retentionPolicy.Enforce(_paths);
+            try
+            {
+                _retentionPolicy.Enforce(_paths);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _logger?.Log(AppLogLevel.Warning, "storage", "Календарь сохранён. Не удалось удалить старые файлы.", error);
+            }
             return SnapshotSaveResult.Success;
         }
         finally
@@ -188,18 +199,18 @@ public sealed class CalendarStore(
         }
     }
 
-    public async Task<ChangeHistory> LoadHistoryAsync(CancellationToken cancellationToken)
+    public async Task<ChangeHistory> LoadHistoryAsync(CancellationToken cancellationToken, bool readOnly = false)
     {
-        _paths.EnsureCreated();
         if (!File.Exists(_paths.ChangeHistoryFile))
         {
             return ChangeHistory.Empty;
         }
 
+        ChangeHistory? history = null;
         try
         {
-            var history = await ReadJsonAsync<ChangeHistory>(_paths.ChangeHistoryFile, cancellationToken).ConfigureAwait(false);
-            if (history?.Batches is null)
+            history = await ReadJsonAsync<ChangeHistory>(_paths.ChangeHistoryFile, cancellationToken).ConfigureAwait(false);
+            if (history?.HasValidStructure() != true)
             {
                 throw new InvalidDataException("История изменений пуста или повреждена.");
             }
@@ -208,17 +219,68 @@ public sealed class CalendarStore(
         }
         catch (Exception error) when (IsCorruptData(error))
         {
-            Quarantine(_paths.ChangeHistoryFile, "История изменений повреждена.", error);
-            return ChangeHistory.Empty;
+            if (readOnly) throw new InvalidDataException("История изменений повреждена.", error);
+            var usable = history?.Batches?.Where(batch => batch?.HasValidStructure() == true).ToArray()
+                ?? await RecoverBatchesAsync(_paths.ChangeHistoryFile, cancellationToken).ConfigureAwait(false);
+            var preserved = Quarantine(_paths.ChangeHistoryFile, "История изменений повреждена.", error);
+            if (usable.Length == 0) return ChangeHistory.Empty;
+
+            var recovered = new ChangeHistory(usable);
+            if (preserved)
+            {
+                try
+                {
+                    await _writer.WriteJsonAsync(_paths.ChangeHistoryFile, recovered, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception saveError) when (saveError is IOException or UnauthorizedAccessException)
+                {
+                    _logger?.Log(AppLogLevel.Warning, "storage", "Не удалось записать восстановленную историю.", saveError);
+                }
+            }
+            return recovered;
         }
+    }
+
+    private sealed record RawHistory(JsonElement[]? Batches);
+
+    // Ошибка преобразования одного поля прерывает чтение всего файла. Повторяем по записям только при сбое.
+    private static async Task<ChangeBatch[]> RecoverBatchesAsync(string path, CancellationToken cancellationToken)
+    {
+        RawHistory? raw;
+        try
+        {
+            raw = await ReadJsonAsync<RawHistory>(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+
+        var usable = new List<ChangeBatch>();
+        foreach (var item in raw?.Batches ?? [])
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var batch = item.Deserialize<ChangeBatch>(JsonDefaults.Options);
+                if (batch?.HasValidStructure() == true) usable.Add(batch);
+            }
+            catch (JsonException)
+            {
+                // Непригодная запись останется в диагностической копии.
+            }
+        }
+        return usable.ToArray();
     }
 
     public async Task AppendHistoryAsync(ChangeBatch batch, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(batch);
+        if (!batch.HasValidStructure()) throw new InvalidDataException("Пакет изменений повреждён.");
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            _paths.EnsureCreated();
             var history = await LoadHistoryAsync(cancellationToken).ConfigureAwait(false);
             if (history.Batches.Any(existing => existing.Id == batch.Id))
             {
@@ -226,7 +288,7 @@ public sealed class CalendarStore(
             }
 
             var batches = history.Batches
-                .Append(batch)
+                .Prepend(batch)
                 .OrderByDescending(item => item.CheckedAt)
                 .Take(_maxHistoryBatches)
                 .ToArray();
@@ -241,11 +303,11 @@ public sealed class CalendarStore(
     public async Task SaveHistoryAsync(ChangeHistory history, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(history);
+        if (!history.HasValidStructure()) throw new InvalidDataException("История изменений повреждена.");
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var normalized = history.Batches
-                .Where(batch => batch is not null)
                 .GroupBy(batch => batch.Id, StringComparer.Ordinal)
                 .Select(group => group.OrderByDescending(batch => batch.CheckedAt).First())
                 .OrderByDescending(batch => batch.CheckedAt)
@@ -303,14 +365,21 @@ public sealed class CalendarStore(
         }
 
         var validation = _validator.Validate(snapshot, baseline: null);
+        if (!validation.IsValid) throw new InvalidDataException(validation.Errors[0].Message);
+        EnsureIntegrity(snapshot);
+    }
+
+    private static void EnsureIntegrity(CalendarSnapshot snapshot)
+    {
         var calculatedId = CalendarSnapshot.Create(snapshot.RetrievedAt, snapshot.SourceUrl, snapshot.Events).Id;
-        if (!validation.IsValid || !snapshot.Id.Equals(calculatedId, StringComparison.Ordinal))
+        if (snapshot.Id != calculatedId || snapshot.Events.Any(item =>
+            item.Url is { IsAbsoluteUri: false } || item.Id != item.ComputeId()))
         {
             throw new InvalidDataException("Снимок календаря не прошёл проверку целостности.");
         }
     }
 
-    private void Quarantine(string path, string message, Exception error)
+    private bool Quarantine(string path, string message, Exception error)
     {
         var stamp = _timeProvider.GetUtcNow().UtcDateTime.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
         var directory = Path.GetDirectoryName(path) ?? _paths.RootDirectory;
@@ -326,10 +395,12 @@ public sealed class CalendarStore(
         {
             File.Move(path, target);
             _logger?.Log(AppLogLevel.Warning, "storage", $"{message} Файл перемещён в {Path.GetFileName(target)}.", error);
+            return true;
         }
         catch (Exception quarantineError)
         {
             _logger?.Log(AppLogLevel.Error, "storage", $"{message} Не удалось переместить повреждённый файл.", quarantineError);
+            return false;
         }
     }
 

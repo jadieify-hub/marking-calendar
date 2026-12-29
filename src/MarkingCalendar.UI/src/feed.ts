@@ -61,11 +61,13 @@ export interface UpcomingTile {
   readonly groups: ReadonlyArray<string>;
   readonly groupCount: number;
   readonly eventCount: number;
+  readonly ongoingCount: number;
 }
 
 export interface UpcomingResult {
   readonly actualDays: 60 | 90 | 365;
   readonly totalDates: number;
+  readonly nextDate?: string;
   readonly tiles: ReadonlyArray<UpcomingTile>;
 }
 
@@ -90,7 +92,7 @@ export function filterEvents(
     if (!filters.categories.has(event.category)) return [];
     if (filters.onlyChanged && event.recentChange === null) return [];
     if (filters.groupMode === "mine" && !selectedGroups.has(normalize(event.group))) return [];
-    if (query && !searchText(event).includes(query)) return [];
+    if (query && !searchFields(event).some(value => normalize(value).includes(query))) return [];
 
     const startDay = event.start ? parseIsoDay(event.start) : null;
     const endDay = event.end ? parseIsoDay(event.end) : null;
@@ -100,8 +102,8 @@ export function filterEvents(
     const continuesFromBefore = startDay !== null
       && startDay < monthStartDay
       && endDay !== null
-      && endDay >= monthStartDay;
-    if (!filters.showPast && primaryDay < monthStartDay) return [];
+      && endDay >= todayDay;
+    if (!filters.showPast && primaryDay < monthStartDay && !continuesFromBefore) return [];
 
     const displayDay = primaryDay;
     const finalDay = endDay ?? startDay ?? primaryDay;
@@ -180,6 +182,7 @@ export function buildUpcoming(events: ReadonlyArray<FeedEvent>, today: string): 
       groups: groups.slice(0, 3),
       groupCount: groups.length,
       eventCount: dayEvents.length,
+      ongoingCount: day === todayDay ? dayEvents.filter(event => event.start && event.start < today).length : 0,
     };
   }).sort((left, right) => left.date.localeCompare(right.date));
 
@@ -187,26 +190,22 @@ export function buildUpcoming(events: ReadonlyArray<FeedEvent>, today: string): 
     actualDays,
     totalDates: allTiles.length,
     tiles: allTiles.slice(0, 4),
+    nextDate: allTiles[4]?.date,
   };
 }
 
 export function highlightSegments(value: string, query: string): HighlightSegment[] {
-  const needle = query.trim();
-  if (normalize(needle).length < 2) return [{ text: value, match: false }];
-  const loweredValue = value.toLocaleLowerCase("ru-RU").replace(/ё/g, "е");
-  const loweredNeedle = needle.toLocaleLowerCase("ru-RU").replace(/ё/g, "е");
+  const needle = normalize(query);
+  if (needle.length < 2) return [{ text: value, match: false }];
+  const pattern = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/е/g, "[её]").replace(/ /g, "\\s+");
   const result: HighlightSegment[] = [];
   let cursor = 0;
-  while (cursor < value.length) {
-    const index = loweredValue.indexOf(loweredNeedle, cursor);
-    if (index < 0) {
-      result.push({ text: value.slice(cursor), match: false });
-      break;
-    }
-    if (index > cursor) result.push({ text: value.slice(cursor, index), match: false });
-    result.push({ text: value.slice(index, index + needle.length), match: true });
-    cursor = index + needle.length;
+  for (const match of value.matchAll(new RegExp(pattern, "giu"))) {
+    if (match.index > cursor) result.push({ text: value.slice(cursor, match.index), match: false });
+    result.push({ text: match[0], match: true });
+    cursor = match.index + match[0].length;
   }
+  if (cursor < value.length) result.push({ text: value.slice(cursor), match: false });
   return result;
 }
 
@@ -221,14 +220,14 @@ export function visibleCounts(months: ReadonlyArray<FeedMonth>): { months: numbe
   };
 }
 
-const searchText = (event: FeedEvent): string => normalize([
+const searchFields = (event: FeedEvent): string[] => [
   event.group,
   event.type,
   event.typeLabel,
   event.stage,
   event.description,
   event.period,
-].join(" "));
+];
 
 const comparePositionedEvents = (left: PositionedFeedEvent, right: PositionedFeedEvent): number =>
   left.displayDate.localeCompare(right.displayDate)
@@ -240,7 +239,7 @@ const compareEventRows = (left: FeedEvent, right: FeedEvent): number =>
   || RU_COLLATOR.compare(left.stage, right.stage)
   || left.id.localeCompare(right.id);
 
-const normalize = (value: string): string => value
+export const normalize = (value: string): string => value
   .replace(/\u00a0/g, " ")
   .replace(/\s+/g, " ")
   .trim()

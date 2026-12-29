@@ -239,10 +239,7 @@ if ($FromPublic) {
 
     try {
         $manifest = $manifestJson | ConvertFrom-Json
-        $generatedAt = [DateTimeOffset]::Parse(
-            [string]$manifest.generatedAt,
-            [System.Globalization.CultureInfo]::InvariantCulture,
-            [System.Globalization.DateTimeStyles]::RoundtripKind)
+        $generatedAt = [DateTimeOffset]$manifest.generatedAt
     }
     catch {
         throw "Публичный манифест повреждён: $($_.Exception.Message)"
@@ -296,35 +293,36 @@ if (-not $FromPublic) {
     $groupsJson = [System.IO.File]::ReadAllText($groupsSource, [System.Text.Encoding]::UTF8)
 }
 
+$staging = [System.IO.Directory]::CreateTempSubdirectory('MarkingCalendar-bundle-').FullName
 try {
-    $groupsPayload = $groupsJson | ConvertFrom-Json
+    [System.IO.File]::WriteAllText((Join-Path $staging 'source.json'), $json)
+    [System.IO.File]::WriteAllText((Join-Path $staging 'groups.json'), $groupsJson)
+    if ($FromPublic) {
+        [System.IO.File]::WriteAllText((Join-Path $staging 'history.json'), $historyJson)
+    }
+
+    $runner = Join-Path $repoRoot 'src\MarkingCalendar.Runner\MarkingCalendar.Runner.csproj'
+    $timestamp = $RetrievedAt.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+    dotnet run --project $runner -c Release -p:RestoreLockedMode=true -p:RuntimeIdentifiers=win-x64 -- prepare-bundled --data $staging --retrieved-at $timestamp --source $SourceUrl.AbsoluteUri
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить и прочитать встроенный снимок.' }
+    $metadata = [System.IO.File]::ReadAllText((Join-Path $staging 'metadata.json'))
+    $verified = $metadata | ConvertFrom-Json
 }
-catch {
-    throw "Карта товарных групп содержит повреждённый JSON: $($_.Exception.Message)"
-}
-if ([int]$groupsPayload.schemaVersion -ne 2) {
-    throw "Версия схемы карты товарных групп не поддерживается: $($groupsPayload.schemaVersion)."
+finally {
+    foreach ($name in 'source.json', 'groups.json', 'history.json', 'metadata.json') {
+        [System.IO.File]::Delete((Join-Path $staging $name))
+    }
+    [System.IO.Directory]::Delete($staging)
 }
 
-try {
-    $payload = $json | ConvertFrom-Json
+if ($verified.itemCount -lt $MinimumItemCount) {
+    throw "Снимок содержит $($verified.itemCount) событий после нормализации, требуется не менее $MinimumItemCount."
 }
-catch {
-    throw "Исходный снимок содержит повреждённый JSON: $($_.Exception.Message)"
-}
-
-$items = @($payload.data.items)
-if ($null -eq $payload.data -or $null -eq $payload.data.items) {
-    throw 'В исходном снимке отсутствует data.items.'
-}
-if ($items.Count -lt $MinimumItemCount) {
-    throw "Исходный снимок содержит $($items.Count) событий; требуется не менее $MinimumItemCount."
-}
-if ($FromPublic -and $items.Count -ne [int]$manifest.eventCount) {
-    throw 'Число событий публичного снимка не совпадает с манифестом.'
+if ($FromPublic -and ($verified.itemCount -ne [int]$manifest.eventCount -or $verified.snapshotId -cne $manifest.snapshotId)) {
+    throw 'Число событий или идентификатор публичного снимка не совпадает с манифестом.'
 }
 
-Write-Host "Снимок проверен: $($items.Count) событий."
+Write-Host "Снимок проверен: $($verified.itemCount) событий, ID $($verified.snapshotId)."
 if ($ValidateOnly) {
     return
 }
@@ -347,12 +345,6 @@ if ($null -ne $resolvedProductsDestination) {
 }
 New-Item -ItemType Directory -Force -Path $directories | Out-Null
 
-$metadata = [ordered]@{
-    retrievedAt = $RetrievedAt.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
-    sourceUrl = $SourceUrl.AbsoluteUri
-    itemCount = $items.Count
-} | ConvertTo-Json
-
 $suffix = [guid]::NewGuid().ToString('N')
 $writes = @(
     [pscustomobject]@{ Path = $resolvedDestination; Content = $json },
@@ -366,7 +358,11 @@ if ($null -ne $resolvedProductsDestination) {
     $writes += [pscustomobject]@{ Path = $resolvedProductsDestination; Content = $productsJson }
 }
 
+if (@($writes.Path | Sort-Object -Unique).Count -ne $writes.Count) {
+    throw 'Для каждого ресурса нужен отдельный путь назначения.'
+}
 $temporaryPaths = @()
+$replaced = 0
 try {
     foreach ($write in $writes) {
         $temporaryPath = "$($write.Path).$suffix.tmp"
@@ -374,8 +370,28 @@ try {
         [System.IO.File]::WriteAllText($temporaryPath, $write.Content, [System.Text.UTF8Encoding]::new($false))
     }
     for ($index = 0; $index -lt $writes.Count; $index++) {
-        [System.IO.File]::Move($temporaryPaths[$index], $writes[$index].Path, $true)
+        $path = $writes[$index].Path
+        if ([System.IO.File]::Exists($path)) {
+            [System.IO.File]::Replace($temporaryPaths[$index], $path, "$path.$suffix.bak")
+        }
+        else {
+            [System.IO.File]::Move($temporaryPaths[$index], $path)
+        }
+        $replaced++
     }
+}
+catch {
+    for ($index = $replaced - 1; $index -ge 0; $index--) {
+        $path = $writes[$index].Path
+        $backup = "$path.$suffix.bak"
+        if ([System.IO.File]::Exists($backup)) {
+            [System.IO.File]::Move($backup, $path, $true)
+        }
+        else {
+            Remove-Item -LiteralPath $path -Force
+        }
+    }
+    throw
 }
 finally {
     foreach ($temporaryPath in $temporaryPaths) {
@@ -383,6 +399,10 @@ finally {
             Remove-Item -LiteralPath $temporaryPath -Force
         }
     }
+}
+
+foreach ($write in $writes) {
+    [System.IO.File]::Delete("$($write.Path).$suffix.bak")
 }
 
 if ($FromPublic) {

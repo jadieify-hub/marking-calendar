@@ -3,7 +3,7 @@ using MarkingCalendar.Infrastructure.Storage;
 
 namespace MarkingCalendar.App.Web;
 
-public sealed record UpdatePresentation(ChangeBatch? Notice, ToastViewModel? Toast, bool MarkSeen);
+public sealed record UpdatePresentation(ChangeBatch? Notice, ToastViewModel? Toast);
 
 public sealed class UpdatePresentationPolicy(IChangeSummaryFactory summaryFactory, TimeProvider timeProvider)
 {
@@ -16,12 +16,12 @@ public sealed class UpdatePresentationPolicy(IChangeSummaryFactory summaryFactor
         ArgumentNullException.ThrowIfNull(state);
         if (state.SelectedGroups.Count == 0)
         {
-            return new UpdatePresentation(batch, null, false);
+            return new UpdatePresentation(batch, null);
         }
 
         if (batch.Changes.GroupTotal > 0)
         {
-            return new UpdatePresentation(batch, null, false);
+            return new UpdatePresentation(batch, null);
         }
 
         var selectedGroups = new HashSet<string>(state.SelectedGroups, StringComparer.OrdinalIgnoreCase);
@@ -32,14 +32,13 @@ public sealed class UpdatePresentationPolicy(IChangeSummaryFactory summaryFactor
             selectedGroups);
         if (summary.MineCount > 0)
         {
-            return new UpdatePresentation(batch, null, false);
+            return new UpdatePresentation(batch, null);
         }
 
         var message = $"Обновлено: {Plural(summary.OthersCount, "изменение", "изменения", "изменений")} по другим группам";
         return new UpdatePresentation(
             null,
-            new ToastViewModel("success", message, "openChanges", batch.Id),
-            true);
+            new ToastViewModel("success", message, "openChanges", batch.Id));
     }
 
     private static string Plural(int count, string one, string few, string many)

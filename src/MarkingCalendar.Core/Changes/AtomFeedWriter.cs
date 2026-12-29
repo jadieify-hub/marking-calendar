@@ -22,6 +22,7 @@ public static class AtomFeedWriter
         using var writer = XmlWriter.Create(text, new XmlWriterSettings
         {
             Indent = true,
+            NewLineChars = "\n",
             OmitXmlDeclaration = false
         });
 
@@ -29,6 +30,9 @@ public static class AtomFeedWriter
         writer.WriteStartElement("feed", AtomNamespace);
         writer.WriteElementString("title", AtomNamespace, "История изменений календаря маркировки");
         writer.WriteElementString("id", AtomNamespace, changelogUrl.AbsoluteUri);
+        writer.WriteStartElement("author", AtomNamespace);
+        writer.WriteElementString("name", AtomNamespace, "Руслан Керусов");
+        writer.WriteEndElement();
         writer.WriteStartElement("link", AtomNamespace);
         writer.WriteAttributeString("href", changelogUrl.AbsoluteUri);
         writer.WriteEndElement();
@@ -42,7 +46,8 @@ public static class AtomFeedWriter
             var summary = summaryFactory.Create(batch.Changes, 30, today, new HashSet<string>());
             writer.WriteStartElement("entry", AtomNamespace);
             writer.WriteElementString("title", AtomNamespace, ChangeMarkdownFormatter.BatchTitle(batch));
-            writer.WriteElementString("id", AtomNamespace, batch.Id);
+            var entryId = new Uri(changelogUrl, "#change-" + Uri.EscapeDataString(batch.Id));
+            writer.WriteElementString("id", AtomNamespace, entryId.AbsoluteUri);
             writer.WriteElementString("updated", AtomNamespace, checkedAt.ToString("O", CultureInfo.InvariantCulture));
             writer.WriteStartElement("link", AtomNamespace);
             writer.WriteAttributeString("href", changelogUrl.AbsoluteUri);

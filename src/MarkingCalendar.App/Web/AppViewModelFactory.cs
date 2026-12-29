@@ -11,6 +11,7 @@ namespace MarkingCalendar.App.Web;
 
 public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, TimeProvider timeProvider)
 {
+    internal const int NoticeLimit = 8;
     private static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
     private static readonly IReadOnlyList<CategoryViewModel> Categories =
     [
@@ -24,9 +25,9 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
     ];
     private static readonly IReadOnlyList<RoleViewModel> Roles =
     [
-        new("retail", "Розница"),
-        new("producer", "Производство или импорт"),
-        new("wholesale", "Опт")
+        new("retail", "Розница", RoleCategories(["retail"])),
+        new("producer", "Производство или импорт", RoleCategories(["producer"])),
+        new("wholesale", "Опт", RoleCategories(["wholesale"]))
     ];
 
     private readonly IChangeSummaryFactory _summaryFactory = summaryFactory ?? throw new ArgumentNullException(nameof(summaryFactory));
@@ -57,9 +58,11 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
         var events = snapshot.Events.Select(item => Event(item, lineages[item.Id], today)).ToArray();
         var novelty = GroupNoveltyBuilder.Build(history);
         var newSince = today.AddDays(-60);
-        var mappedGroups = groupMap is null
+        var selection = groupMap is null ? null : new GroupSelection(groupMap, snapshot.Events);
+        state = selection?.ForCalendar(state) ?? state;
+        var mappedGroups = selection is null
             ? new Dictionary<string, GroupMapEntry>(StringComparer.Ordinal)
-            : GroupMapMatcher.Match(groupMap, snapshot.Events).Matches.ToDictionary(
+            : selection.Matches.ToDictionary(
                 item => GroupKey.Normalize(item.SnapshotGroup),
                 item => item.Entry,
                 StringComparer.Ordinal);
@@ -83,7 +86,7 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
                     Iso(firstEventDate),
                     firstSeen is not null && firstSeen >= newSince,
                     renamedRecently ? groupNovelty?.RenamedFrom : null,
-                    mappedGroup?.IsCompleted ?? false,
+                    mappedGroup?.IsCompleted == true || GroupMapStatuses.IsCompletedName(group.Key),
                     mappedGroup?.GoodsPath is not false,
                     goodsUrl,
                     mappedGroup is null ? null : new Uri(new Uri("https://честныйзнак.рф"), mappedGroup.Link).AbsoluteUri);
@@ -118,10 +121,11 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
             })
             .OfType<GroupSuggestionViewModel>()
             .ToArray();
-        var profile = Profile(state, groupMap);
+        var profile = Profile(state, selection?.Map);
         var priorityCategories = UserRoleCategories.For(state.Roles);
         var seen = new HashSet<string>(state.SeenBatchIds, StringComparer.Ordinal);
-        var historyBatches = history.Batches.Select(batch => Batch(batch, !seen.Contains(batch.Id), summaryGroups, priorityCategories)).ToArray();
+        var groupChanges = GroupChanges(history);
+        var historyBatches = history.Batches.Select(batch => Batch(groupChanges, batch, !seen.Contains(batch.Id), summaryGroups, priorityCategories)).ToArray();
         var historyView = new ChangeHistoryViewModel(historyBatches, historyBatches.Count(batch => batch.IsUnread));
         var notice = noticeBatch is not null
             ? Notice(noticeBatch, summaryGroups, noticeRelatedBatchIds, priorityCategories)
@@ -171,9 +175,14 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
             : $"https://честныйзнак.рф{(link.StartsWith('/') ? "" : "/")}{link}/mark_goods/";
     }
 
+    private static string[] RoleCategories(IEnumerable<string> roles)
+    {
+        var selected = UserRoleCategories.For(roles);
+        return Categories.Select(category => category.Id).Where(id => selected.Contains(Category(id))).ToArray();
+    }
+
     private static UserProfileViewModel Profile(AppState state, GroupMap? groupMap)
     {
-        var roleCategories = UserRoleCategories.For(state.Roles);
         var sectors = groupMap?.Sectors.Select(sector => new SectorViewModel(
             sector.Id,
             sector.Label,
@@ -188,9 +197,7 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
             state.Roles,
             state.SelectedSectors,
             state.ManualGroups,
-            Categories.Select(category => category.Id)
-                .Where(id => roleCategories.Contains(Category(id)))
-                .ToArray(),
+            RoleCategories(state.Roles),
             state.OnboardingCompleted);
     }
 
@@ -229,7 +236,7 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
         var recent = latest is not null
             && latestDate >= today.AddDays(-ChangeTrackingPolicy.RecentChangeWindowDays)
             && latestDate <= today
-                ? LineageEntry(latest)
+                ? history[0]
                 : null;
         return new CalendarEventViewModel(
             item.Id,
@@ -248,31 +255,80 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
             history);
     }
 
-    private static EventLineageEntryViewModel LineageEntry(EventLineageEntry entry) => new(
+    private EventLineageEntryViewModel LineageEntry(EventLineageEntry entry) => new(
         Kind(entry.Kind),
-        entry.CheckedAt.ToString("O", CultureInfo.InvariantCulture),
+        LocalTime(entry.CheckedAt).ToString("O", CultureInfo.InvariantCulture),
         Iso(entry.PreviousStart),
         Iso(entry.PreviousEnd),
         entry.PreviousStage,
         entry.PreviousDescription,
-        entry.ChangedFields.Select(Field).ToArray());
+        entry.ChangedFields.Select(Field).ToArray(),
+        entry.PeriodChange);
 
     private DateOnly LocalDate(DateTimeOffset value) =>
         DateOnly.FromDateTime(LocalTime(value).DateTime);
 
-    private DateTimeOffset LocalTime(DateTimeOffset value) =>
+    internal DateTimeOffset LocalTime(DateTimeOffset value) =>
         TimeZoneInfo.ConvertTime(value, _timeProvider.LocalTimeZone);
 
+    private static ChangeBatch[] GroupChanges(ChangeHistory history) =>
+        history.Batches.Where(item => item.Changes.GroupsAdded.Count + item.Changes.GroupsRenamed.Count > 0)
+            .OrderByDescending(item => item.CheckedAt).ToArray();
+
+    internal ChangeSummaryResult HistorySummary(
+        ChangeHistory history,
+        ChangeBatch batch,
+        IReadOnlySet<string> selectedGroups,
+        IReadOnlySet<EventCategory> priorityCategories) =>
+        HistorySummary(GroupChanges(history), batch, selectedGroups, priorityCategories);
+
+    private ChangeSummaryResult HistorySummary(
+        IReadOnlyList<ChangeBatch> groupChanges,
+        ChangeBatch batch,
+        IReadOnlySet<string> selectedGroups,
+        IReadOnlySet<EventCategory> priorityCategories)
+    {
+        // Follow only explicit renames after this check. A new group with a reused name starts a separate history.
+        var aliases = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var newer in groupChanges)
+        {
+            if (newer.CheckedAt <= batch.CheckedAt) break;
+            foreach (var added in newer.Changes.GroupsAdded) aliases[GroupKey.Normalize(added.Name)] = null;
+            foreach (var pair in newer.Changes.GroupsRenamed.GroupBy(item => GroupKey.Normalize(item.From)))
+            {
+                if (pair.Count() != 1) continue;
+                var to = pair.First().To;
+                aliases[pair.Key] = aliases.GetValueOrDefault(GroupKey.Normalize(to), to);
+            }
+        }
+        var keys = selectedGroups.ToHashSet(StringComparer.Ordinal);
+        foreach (var (oldKey, name) in aliases)
+        {
+            if (name is not null && selectedGroups.Contains(GroupKey.Normalize(name))) keys.Add(oldKey);
+            else keys.Remove(oldKey);
+        }
+        var summary = _summaryFactory.Create(batch.Changes, int.MaxValue, DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime), keys, priorityCategories);
+        if (aliases.Count == 0) return summary;
+        return summary with
+        {
+            Items = summary.Items.Select(item =>
+                aliases.TryGetValue(item.GroupKey, out var current) && current is not null && GroupKey.Normalize(current) != item.GroupKey
+                    ? item with { Detail = $"{item.Detail} · сейчас «{current}»", GroupKey = GroupKey.Normalize(current) }
+                    : item).ToArray()
+        };
+    }
+
     private ChangeBatchViewModel Batch(
+        IReadOnlyList<ChangeBatch> groupChanges,
         ChangeBatch batch,
         bool isUnread,
         IReadOnlySet<string> selectedGroups,
         IReadOnlySet<EventCategory> priorityCategories)
     {
-        var summary = _summaryFactory.Create(batch.Changes, int.MaxValue, DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime), selectedGroups, priorityCategories);
+        var summary = HistorySummary(groupChanges, batch, selectedGroups, priorityCategories);
         return new ChangeBatchViewModel(
             batch.Id,
-            batch.CheckedAt.ToString("dd.MM.yyyy, HH:mm", Russian),
+            LocalTime(batch.CheckedAt).ToString("dd.MM.yyyy, HH:mm", Russian),
             isUnread,
             Counts(summary),
             summary.MineCount,
@@ -286,7 +342,7 @@ public sealed class AppViewModelFactory(IChangeSummaryFactory summaryFactory, Ti
         IReadOnlyList<string>? relatedBatchIds,
         IReadOnlySet<EventCategory> priorityCategories)
     {
-        var summary = _summaryFactory.Create(batch.Changes, 8, DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime), selectedGroups, priorityCategories);
+        var summary = _summaryFactory.Create(batch.Changes, NoticeLimit, DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime), selectedGroups, priorityCategories);
         return new UpdateNoticeViewModel(
             batch.Id,
             Counts(summary),

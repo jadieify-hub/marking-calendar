@@ -12,6 +12,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../assets/groups/groups.json" LogicalName="MarkingCalendar.Resources.groups.json" />
     <EmbeddedResource Include="../MarkingCalendar.App/Resources/bundled-source.json"
                       Link="Resources/bundled-source.json"
                       LogicalName="MarkingCalendar.Resources.bundled-source.json" />

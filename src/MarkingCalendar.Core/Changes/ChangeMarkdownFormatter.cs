@@ -48,7 +48,7 @@ public static class ChangeMarkdownFormatter
     internal static string BatchTitle(ChangeBatch batch)
     {
         var checkedAt = batch.CheckedAt.ToOffset(MoscowOffset);
-        return $"{checkedAt.ToString("dd.MM.yyyy, HH:mm", CultureInfo.GetCultureInfo("ru-RU"))} МСК — {CountText(batch.Changes.Total + batch.Changes.GroupTotal)}";
+        return $"{checkedAt.ToString("dd.MM.yyyy, HH:mm", CultureInfo.GetCultureInfo("ru-RU"))} МСК — {CountText(batch.Changes.TotalIncludingGroups)}";
     }
 
     private static void AppendSection<T>(List<string> lines, string title, IReadOnlyList<T> items, Action<List<string>, T> append)

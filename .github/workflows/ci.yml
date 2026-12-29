@@ -67,6 +67,10 @@ jobs:
       - name: Build application
         run: dotnet build MarkingCalendar.slnx -c Release --no-restore -p:SkipUiBuild=true
 
+      - name: Test bundled data preparation
+        shell: pwsh
+        run: pwsh -NoProfile -File build/test-update-bundled.ps1
+
       - name: Test update feed publication
         shell: pwsh
         run: pwsh -NoProfile -File build/test-publish-update-feed.ps1

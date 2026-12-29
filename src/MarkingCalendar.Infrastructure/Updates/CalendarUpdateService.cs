@@ -45,7 +45,8 @@ public sealed class CalendarUpdateService(
                 : _diffEngine.Compare(baseline.Events, candidate.Events);
             var batch = changes.HasChanges
                 ? new ChangeBatch(
-                    ChangeBatchIdFactory.FromSnapshots(baseline?.Id, candidate.Id),
+                    ChangeBatchIdFactory.FromSnapshots(baseline?.Id, candidate.Id,
+                        await _store.LoadHistoryAsync(cancellationToken).ConfigureAwait(false)),
                     _timeProvider.GetUtcNow(),
                     changes,
                     baseline?.Id,
@@ -71,7 +72,7 @@ public sealed class CalendarUpdateService(
                     message);
             }
 
-            var updatedMessage = changes.Total == 0 ? "Календарь обновлён." : $"Календарь обновлён: {changes.Total} изменений.";
+            var updatedMessage = !changes.HasChanges ? "Календарь обновлён." : $"Календарь обновлён: {changes.TotalIncludingGroups} изменений.";
             _logger?.Log(AppLogLevel.Info, "calendar-update", updatedMessage);
             return new CalendarUpdateResult(
                 CalendarUpdateStatus.Updated,

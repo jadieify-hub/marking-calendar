@@ -30,6 +30,11 @@ public sealed class HistoryRunnerTests
         Assert.Equal(0, manifest.BatchCount);
         Assert.Equal("groups.json", manifest.GroupsUrl);
         Assert.Equal("history/changes.json", manifest.Files.History);
+        using var http = new HttpClient(new PublishedFilesHandler(temp.Path));
+        var publicHistory = await new PublicHistoryClient(http,
+            new Uri("https://raw.githubusercontent.com/jadieify-hub/marking-calendar/data/manifest.json")).FetchAsync(CancellationToken.None);
+        Assert.Empty(publicHistory.History.Batches);
+        Assert.NotEmpty(publicHistory.Groups.Groups);
         Assert.Contains("# История изменений календаря маркировки", await File.ReadAllTextAsync(Path.Combine(temp.Path, "CHANGELOG.md")), StringComparison.Ordinal);
         Assert.Contains("<feed", await File.ReadAllTextAsync(Path.Combine(temp.Path, "feed.xml")), StringComparison.Ordinal);
     }
@@ -62,6 +67,30 @@ public sealed class HistoryRunnerTests
     }
 
     [Fact]
+    public async Task CheckAsync_AccountsForGroupOnlyChangesAndRepeatedTransitions()
+    {
+        using var temp = new TemporaryDirectory();
+        var item = Event(1) with { Group = "Молоко", Url = new Uri("https://example.test/milk/") };
+        var first = Snapshot([item]);
+        var second = Snapshot([item with { Group = "Молочная продукция" }]);
+        var ids = new HashSet<string>();
+        foreach (var target in new[] { second, first, second })
+        {
+            var result = await CreateRunner(first, target).CheckAsync(new HistoryCheckOptions(temp.Path), CancellationToken.None);
+            var lines = result.Output.Split(Environment.NewLine);
+            Assert.Equal("CHANGES=1", lines[1]);
+            var id = lines[0]["CHANGED=".Length..];
+            Assert.True(ids.Add(id));
+            var text = await TelegramAnnouncementRenderer.LoadAndRenderAsync(temp.Path, id, CancellationToken.None);
+            Assert.Contains("Молоко", text);
+            Assert.Contains("Молочная продукция", text);
+            Assert.DoesNotContain("и ещё", text);
+        }
+        Assert.Equal(3, (await ReadManifestAsync(temp.Path)).BatchCount);
+        Assert.Equal("UNCHANGED", (await CreateRunner(first, second).CheckAsync(new HistoryCheckOptions(temp.Path), CancellationToken.None)).Output);
+    }
+
+    [Fact]
     public async Task CheckAsync_UnchangedRunDoesNotRegenerateManifest()
     {
         using var temp = new TemporaryDirectory();
@@ -71,6 +100,29 @@ public sealed class HistoryRunnerTests
         await CreateRunner(baseline, baseline, new FixedTimeProvider(8)).CheckAsync(new HistoryCheckOptions(temp.Path), CancellationToken.None);
 
         Assert.Equal(new DateTimeOffset(2026, 9, 2, 7, 10, 0, TimeSpan.Zero), (await ReadManifestAsync(temp.Path)).GeneratedAt);
+    }
+
+    [Fact]
+    public async Task CheckAsync_RepairsMissingManifestLinksWithoutRedatingTheSnapshot()
+    {
+        using var temp = new TemporaryDirectory();
+        var snapshot = Snapshot([Event(1)]);
+        var options = new HistoryCheckOptions(temp.Path);
+        await CreateRunner(snapshot, snapshot).CheckAsync(options, CancellationToken.None);
+        var path = Path.Combine(temp.Path, "manifest.json");
+        var manifest = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!.AsObject();
+        var generatedAt = manifest["generatedAt"]!.GetValue<DateTimeOffset>();
+        manifest.Remove("groupsUrl");
+        manifest["files"]!.AsObject().Remove("history");
+        await File.WriteAllTextAsync(path, manifest.ToJsonString());
+
+        var result = await CreateRunner(snapshot, snapshot, new FixedTimeProvider(9)).CheckAsync(options, CancellationToken.None);
+
+        Assert.Equal("UNCHANGED", result.Output);
+        using var repaired = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.Equal(generatedAt, repaired.RootElement.GetProperty("generatedAt").GetDateTimeOffset());
+        Assert.Equal("groups.json", repaired.RootElement.GetProperty("groupsUrl").GetString());
+        Assert.Equal("history/changes.json", repaired.RootElement.GetProperty("files").GetProperty("history").GetString());
     }
 
     [Fact]
@@ -102,6 +154,72 @@ public sealed class HistoryRunnerTests
 
         Assert.Equal(HistoryRunnerExitCode.Rejected, result.ExitCode);
         Assert.Equal(baseline.Id, (await ReadCurrentAsync(temp.Path)).Id);
+    }
+
+    [Theory]
+    [InlineData("manifest.json")]
+    [InlineData("CHANGELOG.md")]
+    [InlineData("feed.xml")]
+    public async Task CheckAsync_UnchangedRetryRepairsPublicationWithoutAnnouncingAgain(string failingFile)
+    {
+        using var temp = new TemporaryDirectory();
+        var baseline = Snapshot([Event(1)]);
+        var current = Snapshot([Event(1), Event(2)], minute: 5);
+        var options = new HistoryCheckOptions(temp.Path);
+        await CreateRunner(baseline, baseline).CheckAsync(options, CancellationToken.None);
+        var runner = CreateRunner(baseline, current, writer: new FailOnceWriter(failingFile));
+
+        var failed = await runner.CheckAsync(options, CancellationToken.None);
+        Assert.Equal(HistoryRunnerExitCode.WriteError, failed.ExitCode);
+        Assert.Equal(current.Id, (await ReadCurrentAsync(temp.Path)).Id);
+        var retried = await runner.CheckAsync(options, CancellationToken.None);
+        Assert.Equal("UNCHANGED", retried.Output);
+        var manifest = await ReadManifestAsync(temp.Path);
+        Assert.Equal(current.Id, manifest.SnapshotId);
+        Assert.Equal(1, manifest.BatchCount);
+        using var http = new HttpClient(new PublishedFilesHandler(temp.Path));
+        var published = await new PublicHistoryClient(http,
+            new Uri("https://raw.githubusercontent.com/jadieify-hub/marking-calendar/data/manifest.json")).FetchAsync(CancellationToken.None);
+        var batch = Assert.Single(published.History.Batches);
+        Assert.Equal(current.Id, batch.CurrentSnapshotId);
+        Assert.Contains("Группа 2", await File.ReadAllTextAsync(Path.Combine(temp.Path, "CHANGELOG.md")));
+        Assert.Contains(batch.Id, await File.ReadAllTextAsync(Path.Combine(temp.Path, "feed.xml")));
+        var stable = await CreateRunner(baseline, current, new FixedTimeProvider(9), new FailOnceWriter(failingFile))
+            .CheckAsync(options, CancellationToken.None);
+        Assert.Equal("UNCHANGED", stable.Output);
+    }
+
+    [Fact]
+    public async Task CheckAsync_DryRunRejectsCorruptCurrentWithoutQuarantine()
+    {
+        using var temp = new TemporaryDirectory();
+        var current = Path.Combine(temp.Path, "current.json");
+        await File.WriteAllTextAsync(current, "{");
+        var snapshot = Snapshot([Event(1)]);
+        var result = await CreateRunner(snapshot, snapshot).CheckAsync(new HistoryCheckOptions(temp.Path, DryRun: true), CancellationToken.None);
+        Assert.Equal(HistoryRunnerExitCode.Rejected, result.ExitCode);
+        Assert.Equal(current, Assert.Single(Directory.GetFileSystemEntries(temp.Path)));
+        Assert.Equal("{", await File.ReadAllTextAsync(current));
+    }
+
+    [Fact]
+    public async Task ReadOnlyCommands_RejectIncompleteHistoryWithoutRewritingIt()
+    {
+        using var temp = new TemporaryDirectory();
+        var paths = new AppPaths(temp.Path, AppStorageLayout.Flat);
+        Directory.CreateDirectory(paths.HistoryDirectory);
+        const string content = """
+            {"batches":[{"id":"ok","checkedAt":"2026-12-10T09:00:00Z","changes":{}},{"id":"bad"}]}
+            """;
+        await File.WriteAllTextAsync(paths.ChangeHistoryFile, content);
+        var snapshot = Snapshot([Event(1)]);
+        var check = await CreateRunner(snapshot, snapshot).CheckAsync(
+            new HistoryCheckOptions(temp.Path, DryRun: true), CancellationToken.None);
+        Assert.Equal(HistoryRunnerExitCode.Rejected, check.ExitCode);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            TelegramAnnouncementRenderer.LoadAndRenderAsync(temp.Path, "ok", CancellationToken.None));
+        Assert.Equal(paths.ChangeHistoryFile, Assert.Single(Directory.GetFiles(paths.HistoryDirectory)));
+        Assert.Equal(content, await File.ReadAllTextAsync(paths.ChangeHistoryFile));
     }
 
     [Fact]
@@ -273,7 +391,8 @@ public sealed class HistoryRunnerTests
     }
 
     private static CalendarSnapshot Snapshot(IReadOnlyList<CalendarEvent> events, int minute = 0) =>
-        CalendarSnapshot.Create(new DateTimeOffset(2026, 9, 2, 7, minute, 0, TimeSpan.Zero), new Uri("https://example.test/source"), events);
+        CalendarSnapshot.Create(new DateTimeOffset(2026, 9, 2, 7, minute, 0, TimeSpan.Zero), new Uri("https://example.test/source"),
+            events.Select(item => item with { Id = item.ComputeId() }).ToArray());
 
     private static CalendarEvent Event(int index)
     {
@@ -326,7 +445,7 @@ public sealed class HistoryRunnerTests
         private readonly AtomicFileWriter _inner = new();
         private bool _failed;
 
-        public async Task WriteJsonAsync<T>(string destination, T value, CancellationToken cancellationToken)
+        private void FailIfRequested(string destination)
         {
             var fileName = Path.GetFileName(destination);
             if (!_failed && fileName.Equals(failingFile, StringComparison.OrdinalIgnoreCase))
@@ -335,11 +454,30 @@ public sealed class HistoryRunnerTests
                 throw new IOException($"Failed to write {fileName}.");
             }
 
-            await _inner.WriteJsonAsync(destination, value, cancellationToken);
         }
 
-        public Task WriteTextAsync(string destination, string value, CancellationToken cancellationToken) =>
-            _inner.WriteTextAsync(destination, value, cancellationToken);
+        public Task WriteJsonAsync<T>(string destination, T value, CancellationToken cancellationToken)
+        {
+            FailIfRequested(destination);
+            return _inner.WriteJsonAsync(destination, value, cancellationToken);
+        }
+
+        public Task WriteTextAsync(string destination, string value, CancellationToken cancellationToken)
+        {
+            FailIfRequested(destination);
+            return _inner.WriteTextAsync(destination, value, cancellationToken);
+        }
+    }
+
+    private sealed class PublishedFilesHandler(string root) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var name = request.RequestUri!.AbsolutePath.Split("/data/")[1];
+            var path = Path.Combine(root, name);
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                { Content = new ByteArrayContent(File.ReadAllBytes(path)) });
+        }
     }
 
     private sealed class TemporaryDirectory : IDisposable

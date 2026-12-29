@@ -80,6 +80,17 @@ public sealed class PublicHistoryClientTests
     }
 
     [Fact]
+    public async Task FetchAsync_RejectsMissingChangesBeforeLoadingGroups()
+    {
+        using var http = new HttpClient(new DelegateHandler((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath.EndsWith("manifest.json", StringComparison.Ordinal)
+                ? JsonResponse(Manifest())
+                : JsonResponse(new { batches = new[] { new { id = "a", checkedAt = "2026-12-10T09:00:00Z" } } }))));
+        await Assert.ThrowsAsync<PublicHistoryException>(() =>
+            new PublicHistoryClient(http, ManifestUrl).FetchAsync(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task FetchAsync_LoadsBoundedHistoryFromManifest()
     {
         var history = new ChangeHistory([

@@ -24,6 +24,79 @@ public sealed class CalendarUpdateServiceTests
     }
 
     [Fact]
+    public async Task CheckAsync_RestoresOriginalDateWhenStoredFieldsDisagreeWithId()
+    {
+        var january = Snapshot([Event(1) with { Start = new DateOnly(2027, 1, 1), Description = "&amp;" }]);
+        using var fixture = await Fixture.CreateAsync(january);
+        var paths = new AppPaths(fixture.Root);
+        var broken = january with { Events = [january.Events[0] with { Start = new DateOnly(2027, 2, 1) }] };
+        await new AtomicFileWriter().WriteJsonAsync(paths.CurrentSnapshot, broken, CancellationToken.None);
+        using var service = fixture.ServiceFor(january);
+
+        var restored = await service.CheckAsync(CancellationToken.None);
+
+        Assert.Equal(CalendarUpdateStatus.Updated, restored.Status);
+        Assert.Equal(january, await fixture.Store.LoadCurrentAsync(CancellationToken.None));
+        Assert.Single(Directory.GetFiles(paths.DataDirectory, "current.corrupt-*.json"));
+        Assert.Equal(CalendarUpdateStatus.NoChanges, (await service.CheckAsync(CancellationToken.None)).Status);
+    }
+
+    [Fact]
+    public async Task CheckAsync_RecordsEachRenameAfterReturnButNotTheRepeatedCheck()
+    {
+        var item = Event(1) with { Group = "Молоко", Url = new Uri("https://example.test/milk/") };
+        var first = Snapshot([item]);
+        var second = Snapshot([item with { Group = "Молочная продукция" }]);
+        using var fixture = await Fixture.CreateAsync(first);
+        var state = AppState.Initial.WithGroups(["Молоко"]);
+        foreach (var target in new[] { second, first, second })
+        {
+            using var service = fixture.ServiceFor(target);
+            var result = await service.CheckAsync(CancellationToken.None);
+            Assert.Equal(CalendarUpdateStatus.Updated, result.Status);
+            var history = await fixture.Store.LoadHistoryAsync(CancellationToken.None);
+            Assert.DoesNotContain(result.Batch!.Id, state.SeenBatchIds);
+            state = GroupSubscriptionUpdater.Apply(state, history.Batches).State.WithSeen([result.Batch.Id]);
+        }
+        using var retry = fixture.ServiceFor(second);
+        Assert.Equal(CalendarUpdateStatus.NoChanges, (await retry.CheckAsync(CancellationToken.None)).Status);
+        var saved = await fixture.Store.LoadHistoryAsync(CancellationToken.None);
+        Assert.Equal(3, saved.Batches.DistinctBy(batch => batch.Id).Count());
+        Assert.Equal(3, state.ProcessedGroupRenameBatchIds.Count);
+        Assert.Equal(["молочная продукция"], state.SelectedGroups);
+        Assert.False(GroupSubscriptionUpdater.Apply(state, saved.Batches).StateChanged);
+    }
+
+    [Fact]
+    public async Task CheckAsync_LockedOldLogDoesNotUndoCommittedUpdate()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var fixture = await Fixture.CreateAsync(Snapshot([Event(1)]));
+        var paths = new AppPaths(fixture.Root);
+        var old = Path.Combine(paths.LogDirectory, "old.log");
+        await File.WriteAllTextAsync(old, "old");
+        File.SetLastWriteTimeUtc(old, DateTime.UnixEpoch);
+        await File.WriteAllTextAsync(Path.Combine(paths.LogDirectory, "new.log"), "new");
+        var logger = new RecordingLogger();
+        var retention = new RetentionPolicy(maxLogs: 1);
+        using var store = new CalendarStore(paths, new SnapshotValidator(), new AtomicFileWriter(), retention, logger: logger);
+        var candidate = Snapshot([Event(1), Event(2)], minute: 5);
+        using var service = new CalendarUpdateService(new FixedSource(candidate), store, new EventDiffEngine(), new FixedTimeProvider());
+        using (File.Open(old, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var result = await service.CheckAsync(CancellationToken.None);
+            Assert.Equal(CalendarUpdateStatus.Updated, result.Status);
+            Assert.NotNull(result.Batch);
+            Assert.Equal(candidate, await store.LoadCurrentAsync(CancellationToken.None));
+            Assert.Contains(logger.Entries, entry => entry.Level == AppLogLevel.Warning && entry.Exception is IOException);
+        }
+        Assert.Equal(CalendarUpdateStatus.NoChanges, (await service.CheckAsync(CancellationToken.None)).Status);
+        Assert.Single((await store.LoadHistoryAsync(CancellationToken.None)).Batches);
+        retention.Enforce(paths);
+        Assert.False(File.Exists(old));
+    }
+
+    [Fact]
     public async Task CheckAsync_SavesChangedSnapshotAndOneHistoryBatch()
     {
         using var fixture = await Fixture.CreateAsync(Snapshot([Event(1)]));
@@ -123,7 +196,8 @@ public sealed class CalendarUpdateServiceTests
         Assert.Single((await fixture.Store.LoadHistoryAsync(CancellationToken.None)).Batches);
     }
     private static CalendarSnapshot Snapshot(IReadOnlyList<CalendarEvent> events, int minute = 0) =>
-        CalendarSnapshot.Create(new DateTimeOffset(2026, 9, 2, 10, minute, 0, TimeSpan.FromHours(3)), new Uri("https://example.test/source"), events);
+        CalendarSnapshot.Create(new DateTimeOffset(2026, 9, 2, 10, minute, 0, TimeSpan.FromHours(3)), new Uri("https://example.test/source"),
+            events.Select(item => item with { Id = item.ComputeId() }).ToArray());
 
     private static CalendarEvent Event(int index)
     {

@@ -47,7 +47,12 @@ public sealed class BundledSnapshotLoader(IEventNormalizer normalizer, IAppLogge
                 $"Встроенный снимок содержит {events.Count} событий, но в метаданных указано число событий {metadata.ItemCount}.");
         }
 
-        return CalendarSnapshot.Create(metadata.RetrievedAt, sourceUrl, events);
+        var snapshot = CalendarSnapshot.Create(metadata.RetrievedAt, sourceUrl, events);
+        if (metadata.SnapshotId is not null && metadata.SnapshotId != snapshot.Id)
+            throw new InvalidDataException("Идентификатор встроенного снимка не совпадает с метаданными.");
+        var validation = new SnapshotValidator().Validate(snapshot, null);
+        if (!validation.IsValid) throw new InvalidDataException(validation.Errors[0].Message);
+        return snapshot;
     }
 
     public static async Task<ChangeHistory> LoadHistoryAsync(
@@ -68,11 +73,7 @@ public sealed class BundledSnapshotLoader(IEventNormalizer normalizer, IAppLogge
             throw new InvalidDataException("Встроенная история изменений повреждена.", error);
         }
 
-        if (history?.Batches is null
-            || history.Batches.Count > 500
-            || history.Batches.Any(batch => string.IsNullOrWhiteSpace(batch.Id)
-                || batch.CheckedAt == default
-                || batch.Changes is null))
+        if (history?.HasValidStructure() != true || history.Batches.Count > 500)
         {
             throw new InvalidDataException("Встроенная история изменений некорректна.");
         }
@@ -97,5 +98,5 @@ public sealed class BundledSnapshotLoader(IEventNormalizer normalizer, IAppLogge
         }
     }
 
-    private sealed record BundledSnapshotMetadata(DateTimeOffset RetrievedAt, string SourceUrl, int ItemCount);
+    private sealed record BundledSnapshotMetadata(DateTimeOffset RetrievedAt, string SourceUrl, int ItemCount, string? SnapshotId = null);
 }

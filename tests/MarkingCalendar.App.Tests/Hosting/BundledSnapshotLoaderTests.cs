@@ -12,6 +12,17 @@ namespace MarkingCalendar.App.Tests.Hosting;
 public sealed class BundledSnapshotLoaderTests
 {
     [Fact]
+    public async Task LoadAsync_OpensTheEmbeddedCalendarAndMetadataTogether()
+    {
+        var assembly = typeof(AppBootstrapper).Assembly;
+        await using var source = assembly.GetManifestResourceStream("MarkingCalendar.Resources.bundled-source.json")!;
+        await using var metadata = assembly.GetManifestResourceStream("MarkingCalendar.Resources.bundled-metadata.json")!;
+        var snapshot = await new BundledSnapshotLoader(new EventNormalizer()).LoadAsync(source, metadata, CancellationToken.None);
+
+        Assert.True(snapshot.Events.Count >= 100);
+    }
+
+    [Fact]
     public async Task LoadGroupsAsync_ReadsAndValidatesEmbeddedShape()
     {
         await using var source = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("""

@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using MarkingCalendar.Core.Changes;
 using MarkingCalendar.Core.Snapshots;
 using MarkingCalendar.Infrastructure.Source;
@@ -44,8 +46,12 @@ public sealed class HistoryRunner(
         try
         {
             using var store = CreateStore(paths, _validator);
-            var storedBaseline = await store.LoadCurrentAsync(cancellationToken).ConfigureAwait(false);
+            var storedBaseline = await store.LoadCurrentAsync(cancellationToken, readOnly: true).ConfigureAwait(false);
             var baseline = storedBaseline ?? _bundledSnapshot;
+            var history = await store.LoadHistoryAsync(cancellationToken, readOnly: true).ConfigureAwait(false);
+            var manifest = await ReadManifestAsync(paths, cancellationToken).ConfigureAwait(false);
+            if (!File.Exists(paths.ChangeHistoryFile) && manifest.Value?.BatchCount > 0)
+                throw new InvalidDataException("Отсутствует непустая история из манифеста.");
             if (storedBaseline is null && !options.DryRun)
             {
                 var seeded = await store.SaveValidatedAsync(_bundledSnapshot, cancellationToken).ConfigureAwait(false);
@@ -75,7 +81,7 @@ public sealed class HistoryRunner(
                 ? ChangeSet.Empty
                 : _diffEngine.Compare(baseline.Events, payload.Snapshot.Events);
             var batchId = changes.HasChanges
-                ? ChangeBatchIdFactory.FromSnapshots(baseline.Id, payload.Snapshot.Id)
+                ? ChangeBatchIdFactory.FromSnapshots(baseline.Id, payload.Snapshot.Id, history)
                 : null;
             var batch = batchId is null
                 ? null
@@ -111,35 +117,13 @@ public sealed class HistoryRunner(
                 }
             }
 
-            await _writer.WriteTextAsync(Path.Combine(paths.RootDirectory, "source.json"), payload.RawJson, cancellationToken).ConfigureAwait(false);
-            if (storedBaseline is null || baseline.Id != payload.Snapshot.Id)
-            {
-                var current = baseline.Id == payload.Snapshot.Id ? baseline : payload.Snapshot;
-                var history = await store.LoadHistoryAsync(cancellationToken).ConfigureAwait(false);
-                await _writer.WriteJsonAsync(
-                    Path.Combine(paths.RootDirectory, "manifest.json"),
-                    new PublicHistoryManifest(
-                        1,
-                        _timeProvider.GetUtcNow(),
-                        current.Id,
-                        current.Events.Count,
-                        history.Batches.Count,
-                    new PublicHistoryFiles()),
-                    cancellationToken).ConfigureAwait(false);
-                await _writer.WriteTextAsync(
-                    Path.Combine(paths.RootDirectory, "CHANGELOG.md"),
-                    ChangeMarkdownFormatter.Format(history),
-                    cancellationToken).ConfigureAwait(false);
-                var today = DateOnly.FromDateTime(_timeProvider.GetUtcNow().ToOffset(MoscowOffset).DateTime);
-                await _writer.WriteTextAsync(
-                    Path.Combine(paths.RootDirectory, "feed.xml"),
-                    AtomFeedWriter.Write(history, ChangelogUrl, today),
-                    cancellationToken).ConfigureAwait(false);
-            }
+            if (batch is not null)
+                history = await store.LoadHistoryAsync(cancellationToken, readOnly: true).ConfigureAwait(false);
+            await PublishAsync(paths, payload, history, manifest, cancellationToken).ConfigureAwait(false);
 
             var output = batchId is null
                 ? "UNCHANGED"
-                : $"CHANGED={batchId}{Environment.NewLine}CHANGES={changes.Total.ToString(CultureInfo.InvariantCulture)}";
+                : $"CHANGED={batchId}{Environment.NewLine}CHANGES={changes.TotalIncludingGroups.ToString(CultureInfo.InvariantCulture)}";
             if (anomalyAccepted) output += Environment.NewLine + "ACCEPTED_ANOMALY";
             return new HistoryRunResult(HistoryRunnerExitCode.Success, output);
         }
@@ -171,6 +155,10 @@ public sealed class HistoryRunner(
                 return new HistoryRunResult(HistoryRunnerExitCode.WriteError, $"WRITE_ERROR: {writeError.Message}");
             }
         }
+        catch (InvalidDataException error)
+        {
+            return new HistoryRunResult(HistoryRunnerExitCode.Rejected, $"REJECTED: {error.Message}");
+        }
         catch (HttpRequestException error)
         {
             return new HistoryRunResult(HistoryRunnerExitCode.NetworkError, $"NETWORK_ERROR: {error.Message}");
@@ -178,6 +166,63 @@ public sealed class HistoryRunner(
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             return new HistoryRunResult(HistoryRunnerExitCode.WriteError, $"WRITE_ERROR: {error.Message}");
+        }
+    }
+
+    private static async Task<(PublicHistoryManifest? Value, JsonNode? Json)> ReadManifestAsync(
+        AppPaths paths, CancellationToken cancellationToken)
+    {
+        var path = Path.Combine(paths.RootDirectory, "manifest.json");
+        if (!File.Exists(path)) return default;
+        try
+        {
+            await using var stream = File.OpenRead(path);
+            var json = await JsonNode.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return (json?.Deserialize<PublicHistoryManifest>(JsonDefaults.Options), json);
+        }
+        catch (JsonException)
+        {
+            // Манифест можно восстановить по проверенным снимку и истории.
+            return default;
+        }
+    }
+
+    private async Task PublishAsync(AppPaths paths, CalendarSourcePayload payload, ChangeHistory history,
+        (PublicHistoryManifest? Value, JsonNode? Json) previous, CancellationToken cancellationToken)
+    {
+        var snapshot = payload.Snapshot;
+        var generatedAt = previous.Value?.SnapshotId == snapshot.Id && previous.Value.GeneratedAt != default
+            ? previous.Value.GeneratedAt : _timeProvider.GetUtcNow();
+        var manifest = new PublicHistoryManifest(1, generatedAt, snapshot.Id, snapshot.Events.Count,
+            history.Batches.Count, new PublicHistoryFiles());
+        if (!File.Exists(paths.ChangeHistoryFile))
+            await _writer.WriteJsonAsync(paths.ChangeHistoryFile, history, cancellationToken).ConfigureAwait(false);
+        if (!File.Exists(paths.GroupMapFile))
+        {
+            await using var stream = typeof(HistoryRunner).Assembly.GetManifestResourceStream("MarkingCalendar.Resources.groups.json")
+                ?? throw new InvalidDataException("Не найдена встроенная карта групп.");
+            using var reader = new StreamReader(stream);
+            await _writer.WriteTextAsync(paths.GroupMapFile, await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        await WriteIfChangedAsync(manifest.Files.Source, payload.RawJson).ConfigureAwait(false);
+        await WriteIfChangedAsync(manifest.Files.Changelog, ChangeMarkdownFormatter.Format(history)).ConfigureAwait(false);
+        var today = DateOnly.FromDateTime(generatedAt.ToOffset(MoscowOffset).DateTime);
+        await WriteIfChangedAsync(manifest.Files.Feed, AtomFeedWriter.Write(history, ChangelogUrl, today)).ConfigureAwait(false);
+        // Значения по умолчанию в .NET скрывают пропущенные ссылки от клиентов других платформ.
+        if (!JsonNode.DeepEquals(previous.Json, JsonSerializer.SerializeToNode(manifest, JsonDefaults.Options)))
+            await _writer.WriteJsonAsync(Path.Combine(paths.RootDirectory, "manifest.json"), manifest, cancellationToken).ConfigureAwait(false);
+
+        async Task WriteIfChangedAsync(string name, string content)
+        {
+            var path = Path.Combine(paths.RootDirectory, name);
+            if (File.Exists(path))
+            {
+                var previousText = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+                if (previousText == content || previousText.ReplaceLineEndings("\n") == content) return;
+            }
+            await _writer.WriteTextAsync(path, content, cancellationToken).ConfigureAwait(false);
         }
     }
 

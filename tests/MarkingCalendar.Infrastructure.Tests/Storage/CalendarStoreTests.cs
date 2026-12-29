@@ -9,6 +9,23 @@ namespace MarkingCalendar.Infrastructure.Tests.Storage;
 public sealed class CalendarStoreTests
 {
     [Fact]
+    public void Profile_OnlyOneOwnerPerDirectoryUntilClose()
+    {
+        using var temp = new TemporaryDirectory();
+        var paths = new AppPaths(temp.Path);
+        using (var first = paths.TryAcquireProfile())
+        {
+            Assert.NotNull(first);
+            using var duplicate = new AppPaths(temp.Path).TryAcquireProfile();
+            Assert.Null(duplicate);
+            using var independent = new AppPaths(Path.Combine(temp.Path, "other")).TryAcquireProfile();
+            Assert.NotNull(independent);
+        }
+        using var restarted = paths.TryAcquireProfile();
+        Assert.NotNull(restarted);
+    }
+
+    [Fact]
     public async Task SaveValidatedAsync_PersistsSnapshotThatCanBeReloaded()
     {
         using var temp = new TemporaryDirectory();
@@ -76,13 +93,17 @@ public sealed class CalendarStoreTests
         Assert.Contains(logger.Entries, entry => entry.Level == AppLogLevel.Warning && entry.Source == "storage");
     }
 
-    [Fact]
-    public async Task LoadHistoryAsync_QuarantinesTruncatedHistoryAndReturnsEmpty()
+    [Theory]
+    [InlineData("{\"batches\":[")]
+    [InlineData("""{"batches":[{"id":"a","checkedAt":"2026-12-10T09:00:00Z"}]}""")]
+    [InlineData("""{"batches":[{"id":"a","checkedAt":"2026-12-10T09:00:00Z","source":null,"changes":{}}]}""")]
+    [InlineData("""{"batches":[{"id":"a","checkedAt":"2026-12-10T09:00:00Z","changes":{"moved":[{}]}}]}""")]
+    public async Task LoadHistoryAsync_QuarantinesInvalidHistoryAndReturnsEmpty(string json)
     {
         using var temp = new TemporaryDirectory();
         var paths = new AppPaths(temp.Path);
         paths.EnsureCreated();
-        await File.WriteAllTextAsync(paths.ChangeHistoryFile, "{\"batches\":[");
+        await File.WriteAllTextAsync(paths.ChangeHistoryFile, json);
         using var store = new CalendarStore(
             paths,
             new SnapshotValidator(),
@@ -93,7 +114,37 @@ public sealed class CalendarStoreTests
 
         Assert.Equal(ChangeHistory.Empty, loaded);
         Assert.False(File.Exists(paths.ChangeHistoryFile));
-        Assert.Single(Directory.GetFiles(paths.HistoryDirectory, "changes.corrupt-20260902-070506*.json"));
+        var copy = Assert.Single(Directory.GetFiles(paths.HistoryDirectory, "changes.corrupt-20260902-070506*.json"));
+        Assert.Equal(json, await File.ReadAllTextAsync(copy));
+    }
+
+    [Theory]
+    [InlineData("""{"id":"missing","checkedAt":"2026-12-11T09:00:00Z"}""")]
+    [InlineData("""{"id":"bad-time","checkedAt":"bad","changes":{}}""")]
+    public async Task LoadHistoryAsync_RetainsUsableBatchAndBacksUpWholeMixedFile(string invalidBatch)
+    {
+        using var temp = new TemporaryDirectory();
+        var paths = new AppPaths(temp.Path);
+        paths.EnsureCreated();
+        var mixed = $$$"""
+            {"batches":[{{{invalidBatch}}},{"id":"ok","checkedAt":"2026-12-10T09:00:00Z","changes":{"added":[]}}]}
+            """;
+        await File.WriteAllTextAsync(paths.ChangeHistoryFile, mixed);
+        using var store = CreateStore(temp.Path);
+        Assert.Equal("ok", Assert.Single((await store.LoadHistoryAsync(CancellationToken.None)).Batches).Id);
+        Assert.Equal("ok", Assert.Single((await store.LoadHistoryAsync(CancellationToken.None)).Batches).Id);
+        Assert.Equal(mixed, await File.ReadAllTextAsync(Assert.Single(Directory.GetFiles(paths.HistoryDirectory, "changes.corrupt-*.json"))));
+    }
+
+    [Fact]
+    public async Task SaveHistoryAsync_RejectsUnknownKindBeforeOpeningEventCard()
+    {
+        using var temp = new TemporaryDirectory();
+        using var store = CreateStore(temp.Path);
+        var change = EventChange.Moved(Event(1), Event(2)) with { Kind = (ChangeKind)999 };
+        var history = new ChangeHistory([new ChangeBatch("bad", DateTimeOffset.UtcNow, new ChangeSet([], [], [change], []))]);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.SaveHistoryAsync(history, CancellationToken.None));
     }
 
     [Fact]
@@ -232,7 +283,8 @@ public sealed class CalendarStoreTests
         new(new AppPaths(root), new SnapshotValidator(), new AtomicFileWriter());
 
     private static CalendarSnapshot Snapshot(IReadOnlyList<CalendarEvent> events) =>
-        CalendarSnapshot.Create(new DateTimeOffset(2026, 9, 2, 10, 0, 0, TimeSpan.FromHours(3)), new Uri("https://example.test/source"), events);
+        CalendarSnapshot.Create(new DateTimeOffset(2026, 9, 2, 10, 0, 0, TimeSpan.FromHours(3)), new Uri("https://example.test/source"),
+            events.Select(item => item with { Id = item.ComputeId() }).ToArray());
 
     private static CalendarEvent Event(int index)
     {

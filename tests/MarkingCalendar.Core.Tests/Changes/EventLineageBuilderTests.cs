@@ -30,6 +30,23 @@ public sealed class EventLineageBuilderTests
     }
 
     [Fact]
+    public void Build_FollowsEarlierMovesAfterReturnToSameDate()
+    {
+        var january = E("2026-01-01", "Старт");
+        var february = E("2026-02-01", "Старт");
+        var march = E("2026-03-01", "Старт");
+        var history = new ChangeHistory([
+            Batch("3", "2025-12-03", new ChangeSet([], [], [EventChange.Moved(march, february)], [])),
+            Batch("2", "2025-12-02", new ChangeSet([], [], [EventChange.Moved(february, march)], [])),
+            Batch("1", "2025-12-01", new ChangeSet([], [], [EventChange.Moved(january, february)], []))
+        ]);
+
+        var lineage = EventLineageBuilder.Build(history, [february])[february.Id];
+        Assert.Equal(3, lineage.MoveCount);
+        Assert.Equal([march.Start, february.Start, january.Start], lineage.Entries.Select(item => item.PreviousStart));
+    }
+
+    [Fact]
     public void Build_ReturnsEmptyLineageForEventWithoutHistory()
     {
         var current = E("2026-09-01", "Старт");

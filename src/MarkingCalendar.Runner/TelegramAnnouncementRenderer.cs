@@ -22,7 +22,7 @@ public static class TelegramAnnouncementRenderer
             new SnapshotValidator(),
             new AtomicFileWriter(),
             maxHistoryBatches: 500);
-        var history = await store.LoadHistoryAsync(cancellationToken).ConfigureAwait(false);
+        var history = await store.LoadHistoryAsync(cancellationToken, readOnly: true).ConfigureAwait(false);
         var batch = history.Batches.FirstOrDefault(item => item.Id.Equals(batchId, StringComparison.Ordinal))
             ?? throw new InvalidOperationException($"Пакет изменений {batchId} не найден.");
         return Render(batch);
@@ -34,7 +34,7 @@ public static class TelegramAnnouncementRenderer
         var checkedAt = batch.CheckedAt.ToOffset(MoscowOffset);
         var today = DateOnly.FromDateTime(checkedAt.DateTime);
         var factory = new ChangeSummaryFactory();
-        var maximumItems = Math.Min(30, batch.Changes.Total);
+        var maximumItems = Math.Min(30, batch.Changes.TotalIncludingGroups);
         for (var itemLimit = maximumItems; itemLimit >= 0; itemLimit--)
         {
             var summary = factory.Create(batch.Changes, itemLimit, today, new HashSet<string>());

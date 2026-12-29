@@ -90,21 +90,6 @@ jobs:
           set -e
           cp -- assets/groups/groups.json data/groups.json
           cmp --silent assets/groups/groups.json data/groups.json
-          if [ -f data/manifest.json ]; then
-            python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          path = Path("data/manifest.json")
-          manifest = json.loads(path.read_text(encoding="utf-8-sig"))
-          if manifest.get("groupsUrl") != "groups.json":
-              manifest["groupsUrl"] = "groups.json"
-              path.write_text(
-                  json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                  encoding="utf-8",
-              )
-          PY
-          fi
           set +e
           output=$(dotnet run --project src/MarkingCalendar.Runner/MarkingCalendar.Runner.csproj --configuration Release --no-restore -- validate-groups --data ./data 2>&1)
           exit_code=$?
@@ -139,10 +124,7 @@ jobs:
           if [ ! -f data/README.md ]; then
             printf '%s\n%s\n' 'Публичная история изменений «Календаря маркировки».' 'Файлы формируются автоматически из проверенных общедоступных данных честныйзнак.рф.' > data/README.md
           fi
-          git -C data add -- current.json source.json groups.json manifest.json CHANGELOG.md feed.xml README.md
-          if [ -f data/history/changes.json ]; then
-            git -C data add -- history/changes.json
-          fi
+          git -C data add -- current.json source.json history/changes.json groups.json manifest.json CHANGELOG.md feed.xml README.md
           set +e
           git -C data diff --cached --quiet
           diff_exit=$?

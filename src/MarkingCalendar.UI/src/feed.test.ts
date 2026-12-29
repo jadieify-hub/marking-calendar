@@ -59,14 +59,20 @@ const allFilters: FeedFilters = {
 };
 
 describe("timeline feed selectors", () => {
-  it("starts at the current month even when an older interval is still active", () => {
+  it("keeps active intervals with their original dates next to the current month", () => {
     expect(fixture).toHaveLength(24);
 
     const filtered = filterEvents(fixture, allFilters, today);
 
     expect(filtered.map((item) => item.id)).not.toContain("old-2016");
     expect(filtered.map((item) => item.id)).not.toContain("past");
-    expect(filtered.map((item) => item.id)).not.toContain("interval");
+    expect(filtered.find((item) => item.id === "interval")).toMatchObject({
+      displayDate: "2025-12-15", isContinuing: true, end: "2026-09-20",
+    });
+    const ends = [event("just-ended", "2026-08-03", "А", { end: "2026-09-01" }),
+      event("inclusive", "2026-08-03", "А", { end: today })];
+    expect(filterEvents(ends, allFilters, today).map(item => item.id)).toEqual(["inclusive"]);
+    expect(filterEvents(ends, { ...allFilters, showPast: true }, today)).toHaveLength(2);
     expect(filtered.map((item) => item.id)).toContain("next-year");
   });
 
@@ -96,6 +102,9 @@ describe("timeline feed selectors", () => {
     expect(highlightSegments("Старт обязательной маркировки", "маркировки")).toEqual([
       { text: "Старт обязательной ", match: false },
       { text: "маркировки", match: true },
+    ]);
+    expect(highlightSegments("Тест.   Учёт + QR", "тест.  учет +")).toEqual([
+      { text: "Тест.   Учёт +", match: true }, { text: " QR", match: false },
     ]);
     expect(highlightSegments("Партионный учёт", "учет")).toEqual([
       { text: "Партионный ", match: false },
@@ -136,6 +145,8 @@ describe("timeline feed selectors", () => {
     expect(upcoming.actualDays).toBe(60);
     expect(upcoming.totalDates).toBe(5);
     expect(upcoming.tiles).toHaveLength(4);
+    expect(upcoming.nextDate).toBe("2026-10-21");
+    expect(buildUpcoming(events.slice(0, -1), today).nextDate).toBeUndefined();
     expect(upcoming.tiles[0]).toMatchObject({
       date: "2026-10-17",
       groups: ["БАД", "Обувь"],

@@ -43,6 +43,43 @@ public sealed class AppViewModelFactoryTests
     }
 
     [Fact]
+    public void History_MatchesOnlyConfirmedRenamesAndShowsLocalTimeAcrossMidnight()
+    {
+        var at = new DateTimeOffset(2026, 9, 1, 23, 10, 0, TimeSpan.Zero);
+        var old = new ChangeBatch("old", at, new ChangeSet([Event("1", "Игрушки"), Event("2", "Игры")], [], [], []));
+        var renamed = new ChangeBatch("new", at.AddMinutes(10),
+            new ChangeSet([], [], [], [], groupsRenamed: [new("Игрушки", "Детские игрушки")]));
+        var snapshot = CalendarSnapshot.Create(at, new Uri("https://example.test"), [Event("1", "Детские игрушки")]);
+        var result = new AppViewModelFactory(new ChangeSummaryFactory(), new FixedTimeProvider()).Create(
+            snapshot, new ChangeHistory([renamed, old]), new AppStatusViewModel("ready", ""), null,
+            AppState.Initial.WithGroups(["Детские игрушки"]));
+        var previous = result.History.Batches[1];
+        Assert.Equal("02.09.2026, 02:10", previous.CheckedAt);
+        Assert.Equal(1, previous.MineCount);
+        var mine = Assert.Single(previous.Items, item => item.Mine);
+        Assert.StartsWith("Игрушки —", mine.Title);
+        Assert.Contains("Детские игрушки", mine.Detail);
+        Assert.Contains("01.09.2026", mine.Detail);
+        Assert.Equal(1, result.History.Batches[0].MineCount);
+    }
+
+    [Fact]
+    public void History_DoesNotInheritAnUnrelatedGroupWithTheSameName()
+    {
+        var at = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero);
+        var old = new ChangeBatch("old", at, new ChangeSet([Event("1", "Игрушки")], [], [], []));
+        var added = new ChangeBatch("new", at.AddDays(1),
+            new ChangeSet([], [], [], [], groupsAdded: [new("Игрушки", 1, null)]));
+        var snapshot = CalendarSnapshot.Create(at.AddDays(1), new Uri("https://example.test"), [Event("2", "Игрушки")]);
+        var result = new AppViewModelFactory(new ChangeSummaryFactory(), new FixedTimeProvider()).Create(
+            snapshot, new ChangeHistory([added, old]), new AppStatusViewModel("ready", ""), null, AppState.Initial.WithGroups(["Игрушки"]));
+        Assert.Equal(1, result.History.Batches[0].MineCount);
+        var previous = Assert.Single(result.History.Batches[1].Items);
+        Assert.False(previous.Mine);
+        Assert.DoesNotContain("сейчас", previous.Detail);
+    }
+
+    [Fact]
     public void Create_AssignsCategoryColorsAndFormatsDatesInHost()
     {
         var calendarEvent = new CalendarEvent(
@@ -342,6 +379,8 @@ public sealed class AppViewModelFactoryTests
             result.Profile.Sectors,
             sector => { Assert.Equal("food", sector.Id); Assert.Equal(1, sector.ActiveGroupCount); },
             sector => { Assert.Equal("pharma", sector.Id); Assert.Equal(1, sector.ActiveGroupCount); });
+        var roles = result.Profile.Roles;
+        Assert.Equal(["edo", "ban", "registration"], roles.Single(role => role.Id == "wholesale").Categories);
         Assert.Equal(["retail", "producer"], result.Profile.SelectedRoles);
         Assert.Equal(["pharma"], result.Profile.SelectedSectors);
         Assert.Equal(["retail", "edo", "ban", "permit", "marking", "registration"], result.Profile.RoleCategories);
@@ -475,6 +514,26 @@ public sealed class AppViewModelFactoryTests
         Assert.True(Assert.Single(result.UpdateNotice.Items).Mine);
         Assert.Equal("игрушки", Assert.Single(result.UpdateNotice.Items).GroupKey);
         Assert.Equal(expectedRecent, item.RecentChange is not null);
+    }
+
+    [Fact]
+    public void Create_UsesTheSameEndDateAndLocalDayInTheEventAndBatch()
+    {
+        var before = Event("before", "Автозапчасти") with { End = new DateOnly(2027, 2, 28) };
+        var after = before with { Id = "after", End = new DateOnly(2026, 12, 29) };
+        var instant = new DateTimeOffset(2026, 9, 1, 23, 30, 0, TimeSpan.Zero);
+        var batch = new ChangeBatch("end", instant, new ChangeSet([], [], [EventChange.Moved(before, after)], []));
+        var factory = new AppViewModelFactory(new ChangeSummaryFactory(), new FixedTimeProvider());
+
+        var result = factory.Create(
+            CalendarSnapshot.Create(instant, new Uri("https://example.test"), [after]),
+            new ChangeHistory([batch]), new AppStatusViewModel("ready", "Готово"), null, AppState.Initial);
+
+        var eventEntry = Assert.Single(Assert.Single(result.Events).History);
+        var batchEntry = Assert.Single(Assert.Single(result.History.Batches).Items);
+        Assert.Equal("Окончание: 28.02.2027 → 29.12.2026", eventEntry.PeriodChange);
+        Assert.Equal(batchEntry.Detail, eventEntry.PeriodChange);
+        Assert.StartsWith("2026-09-02T02:30", eventEntry.CheckedAt);
     }
 
     [Fact]

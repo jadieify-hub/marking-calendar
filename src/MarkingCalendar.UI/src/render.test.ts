@@ -81,18 +81,44 @@ describe("renderApp", () => {
     renderApp(root, { ...model, events: [...events, model.events[1]], eventCount: 96,
       selectedGroups: ["игрушки"], hasSelectedGroups: true }, send);
     expect(root.querySelector('[data-action="load-more"]')).not.toBeNull();
+    const exportButton = root.querySelector<HTMLButtonElement>('[data-action="export-calendar"]')!;
+    expect(exportButton.textContent).toBe("Сохранить ICS · 95");
+    exportButton.click();
+    expect(send).toHaveBeenCalledWith({ type: "exportCalendar", eventIds: events.map(event => event.id) });
     const print = root.querySelector<HTMLButtonElement>('[data-action="print-calendar"]');
     expect(print).not.toBeNull();
     print!.click();
     const sheet = root.querySelector(".print-calendar")!;
     expect(sheet.querySelectorAll("tbody tr")).toHaveLength(95);
     expect(sheet.textContent).toContain("Событие 95");
+    expect(sheet.textContent).toContain("Мои группы: Игрушки");
     expect(sheet.textContent).not.toContain("Обувь");
-    expect(sheet.textContent).toContain(model.updatedAt);
+    expect(sheet.querySelector("thead")?.textContent).toContain(model.updatedAt);
+    expect(sheet.querySelector("thead")?.textContent).toContain("Календарь маркировки");
+    expect(sheet.querySelector("thead")?.textContent).not.toContain("Мои группы");
+    expect(sheet.querySelectorAll("th[scope=col]")).toHaveLength(4);
     expect(send).toHaveBeenCalledWith({ type: "printCalendar" });
     root.querySelector<HTMLButtonElement>('[data-action="save-calendar-pdf"]')!.click();
     expect(send).toHaveBeenCalledWith({ type: "saveCalendarPdf" });
     expect(root.querySelectorAll(".print-calendar")).toHaveLength(1);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "setGroups" }));
+  });
+
+  it("prints the actual temporary group filter without changing subscriptions", () => {
+    const root = document.createElement("div");
+    const send = vi.fn();
+    renderApp(root, model, send);
+    const pdf = root.querySelector<HTMLButtonElement>('[data-action="save-calendar-pdf"]')!;
+    pdf.click();
+    expect(root.querySelector(".print-calendar")?.textContent).toContain("Все группы");
+    expect(root.querySelectorAll(".print-calendar tbody tr")).toHaveLength(2);
+    const shoes = root.querySelector<HTMLInputElement>('[data-group="обувь"]')!;
+    shoes.checked = false;
+    shoes.dispatchEvent(new Event("change", { bubbles: true }));
+    pdf.click();
+    expect(root.querySelector(".print-calendar")?.textContent).toContain("Выбранные группы: Игрушки");
+    expect(root.querySelector(".print-calendar")?.textContent).not.toContain("Обувь");
+    expect(root.querySelectorAll(".print-calendar tbody tr")).toHaveLength(1);
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "setGroups" }));
   });
 
@@ -112,6 +138,15 @@ describe("renderApp", () => {
     search.dispatchEvent(new Event("input", { bubbles: true }));
     expect(root.querySelector<HTMLButtonElement>('[data-action="print-calendar"]')?.disabled).toBe(true);
     expect(root.querySelector<HTMLButtonElement>('[data-action="save-calendar-pdf"]')?.disabled).toBe(true);
+  });
+
+  it("keeps the submitted PDF selection if the calendar changes during saving", () => {
+    const root = document.createElement("div");
+    renderApp(root, model, () => new Promise(() => {}));
+    root.querySelector<HTMLButtonElement>('[data-action="save-calendar-pdf"]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-category="marking"]')!.click();
+    window.dispatchEvent(new Event("beforeprint"));
+    expect(root.querySelectorAll(".print-calendar tbody tr")).toHaveLength(2);
   });
 
   it("prepares a fresh table for native printing before and after filter changes", () => {
@@ -166,12 +201,78 @@ describe("renderApp", () => {
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "setGroups" }));
   });
 
+  it("keeps codes separate and ranks actual source codes before mentions and exclusions", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    renderApp(root, { ...model, products: { ...products, catalog: bundledProducts } }, vi.fn());
+    root.querySelector<HTMLButtonElement>('[data-action="products"]')!.click();
+    const search = root.querySelector<HTMLInputElement>("[data-products-search]")!;
+    const find = (value: string): void => { search.value = value; search.dispatchEvent(new Event("input")); };
+    find("04010402");
+    expect(root.querySelector(".products-empty")).not.toBeNull();
+    const frozenRows = bundledProducts.groups.find(group => group.id === "semi_frozen")!.rows
+      .filter(row => row.tnvedText.includes("0406 10 800 0"));
+    for (const query of ["0406", "04 06", "04.06"]) {
+      find(query);
+      expect(Array.from(root.querySelectorAll<HTMLElement>(".product-match"), hit => hit.dataset.match))
+        .toEqual(["exact", "exact", "exact", "exact", ...frozenRows.map(() => "prefix"), "mention"]);
+      expect(root.querySelector('[data-match="prefix"] mark')?.textContent).toBe("0406 10 800 0");
+      expect(root.querySelector('[data-match="mention"]')?.textContent).toContain("204060");
+      expect(root.querySelector(".products-count")?.textContent).toContain("4 группы");
+    }
+    root.querySelector<HTMLButtonElement>('[data-jump-group="dairy"]')!.click();
+    expect(document.activeElement?.textContent).toContain("Молочная продукция");
+    const next = new KeyboardEvent("keydown", { key: "Tab", cancelable: true, bubbles: true });
+    document.activeElement!.dispatchEvent(next);
+    expect(next.defaultPrevented).toBe(false);
+    find("2523 10 000 0");
+    const exclusion = root.querySelector<HTMLElement>(".product-match")!;
+    expect(exclusion.dataset.match).toBe("mention");
+    expect(exclusion.textContent).toContain("за исключением 2523 10 000 0");
+    expect(exclusion.closest("details:not([open])")).toBeNull();
+    find("10.51");
+    expect(root.querySelector('[data-match="exact"]')?.textContent).toContain("ОКПД 2");
+    const group = root.querySelector<HTMLSelectElement>("[data-product-group]")!;
+    group.value = "autoparts";
+    group.dispatchEvent(new Event("change"));
+    find("зубные   ершики");
+    expect(root.querySelector(".products-empty")?.textContent).toContain("Автозапчасти");
+    expect(root.querySelector(".products-empty")?.textContent).toContain("не означает отсутствие требований");
+    root.querySelector<HTMLButtonElement>(".products-empty button")!.click();
+    expect(search.value).toBe("зубные   ершики");
+    expect(group.value).toBe("");
+    expect(root.querySelectorAll(".products-group")).toHaveLength(1);
+    expect(root.querySelector(".products-results mark")?.textContent?.toLowerCase()).toContain("зубные ёршики");
+    root.remove();
+  });
+
+  it("keeps a broader source position separate from a ten-digit code and respects nested exclusions", () => {
+    const root = document.createElement("div");
+    renderApp(root, { ...model, products: { ...products, catalog: bundledProducts } }, vi.fn());
+    root.querySelector<HTMLButtonElement>('[data-action="products"]')!.click();
+    const search = root.querySelector<HTMLInputElement>("[data-products-search]")!;
+    const find = (value: string): void => { search.value = value; search.dispatchEvent(new Event("input")); };
+    find("2936 90 000 9");
+    expect(Array.from(root.querySelectorAll(".product-match mark"), el => el.textContent)).toEqual(["2936 90 000 9", "2936"]);
+    expect(root.querySelector('[data-match="broader"]')?.closest("section")?.querySelector("h3")?.textContent)
+      .toBe(bundledProducts.groups.find(group => group.id === "dietarysup")!.name);
+    find("2936010000");
+    expect(root.querySelector('[data-match="exact"]')).toBeNull();
+    expect(root.querySelector('[data-match="broader"] strong')?.textContent).toContain("более общий код");
+    find("2106108000");
+    const frozen = Array.from(root.querySelectorAll(".products-group")).find(el => el.querySelector("h3")?.textContent?.startsWith("Полуфабрикаты"));
+    expect(frozen?.querySelector('[data-match="mention"] mark')?.textContent).toBe("2106 10");
+    expect(frozen?.querySelector('[data-match="broader"]')).toBeNull();
+  });
+
   it("does not find sports nutrition by broad tariff meanings and keeps numeric lookup available", () => {
     const root = document.createElement("div");
     renderApp(root, { ...model, products: { ...products, catalog: bundledProducts } }, vi.fn());
     root.querySelector<HTMLButtonElement>('[data-action="help"]')!.click();
     root.querySelector<HTMLButtonElement>('[data-action="products"]')!.click();
-    root.querySelector<HTMLButtonElement>('[data-product-group="sportpit"]')!.click();
+    const group = root.querySelector<HTMLSelectElement>("[data-product-group]")!;
+    group.value = "sportpit";
+    group.dispatchEvent(new Event("change"));
     const search = root.querySelector<HTMLInputElement>('[data-products-search]')!;
     search.value = "воды";
     search.dispatchEvent(new Event("input", { bubbles: true }));
@@ -184,10 +285,11 @@ describe("renderApp", () => {
 
   it("keeps a qualifier attached to the whole product name instead of splitting at semicolons", () => {
     const root = document.createElement("div");
+    const { name } = bundledProducts.groups.find((group) => group.id === "children")!;
     renderApp(root, { ...model,
       products: { ...products, catalog: bundledProducts },
-      groups: [{ key: "детские игрушки", name: "Детские игрушки", eventCount: 1 }],
-      events: [{ ...model.events[0], group: "Детские игрушки" }],
+      groups: [{ key: name.toLocaleLowerCase("ru-RU"), name, eventCount: 1 }],
+      events: [{ ...model.events[0], group: name }],
     }, vi.fn());
     root.querySelector<HTMLButtonElement>("[data-card-key]")!.click();
     expect(root.querySelectorAll(".event-product-names li")).toHaveLength(4);
@@ -222,11 +324,35 @@ describe("renderApp", () => {
     search.value = "3307410000";
     search.dispatchEvent(new Event("input", { bubbles: true }));
 
-    expect(root.querySelector<HTMLDetailsElement>(".product-row > details")?.open).toBe(true);
+    expect(root.querySelector(".product-match")?.textContent).toContain("кроме 3307 41 000 0");
+    expect(root.querySelector<HTMLDetailsElement>(".product-row > details")?.open).toBe(false);
     expect(root.querySelector(".product-row")?.textContent).toContain("Кроме ароматических средств");
     expect(root.querySelector(".product-meanings")?.textContent).toContain("включая упомянутые в исключениях");
     expect(root.querySelector(".product-meanings")?.textContent).toContain("3307410000 — Агарбатти и прочие благовония");
     expect(root.querySelector(".product-meanings")?.textContent).not.toContain("3305 — Средства для волос");
+  });
+
+  it("keeps the active product result and the feed intact when only source status changes", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const mounted = mountApp(root, vi.fn());
+    mounted.update({ ...model, products });
+    const card = root.querySelector(".feed-card");
+    root.querySelector<HTMLButtonElement>('[data-action="products"]')!.click();
+    const results = root.querySelector<HTMLElement>(".products-results")!;
+    const details = results.querySelector("details")!;
+    details.open = true;
+    const summary = details.querySelector("summary")!;
+    summary.focus();
+    results.scrollTop = 320;
+
+    mounted.update({ ...model, products: { ...products, message: "Только что проверено" } });
+
+    expect(root.querySelector(".products-status")?.textContent).toBe("Только что проверено");
+    expect(root.querySelector(".products-results")?.scrollTop).toBe(320);
+    expect(document.activeElement).toBe(summary);
+    expect(root.querySelector(".feed-card")).toBe(card);
+    root.remove();
   });
 
   it("opens a catalog group without calendar events and preserves search and group across updates", () => {
@@ -235,7 +361,9 @@ describe("renderApp", () => {
     mounted.update({ ...model, products });
     root.querySelector<HTMLButtonElement>('[data-action="help"]')!.click();
     root.querySelector<HTMLButtonElement>('[data-action="products"]')!.click();
-    root.querySelector<HTMLButtonElement>('[data-product-group="homeware"]')!.click();
+    const group = root.querySelector<HTMLSelectElement>("[data-product-group]")!;
+    group.value = "homeware";
+    group.dispatchEvent(new Event("change"));
     const search = root.querySelector<HTMLInputElement>('[data-products-search]')!;
     search.value = "посуда";
     search.dispatchEvent(new Event("input", { bubbles: true }));
@@ -251,7 +379,7 @@ describe("renderApp", () => {
     mounted.update({ ...model, products: updatedProducts });
 
     expect(root.querySelector<HTMLInputElement>('[data-products-search]')?.value).toBe("посуда");
-    expect(root.querySelector('[data-product-group="homeware"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(root.querySelector<HTMLSelectElement>("[data-product-group]")?.value).toBe("homeware");
     expect(root.querySelector(".products-dialog")?.textContent).toContain("Не удалось обновить справочник");
     expect(root.querySelector(".products-dialog")?.textContent).toContain("Обновлённые предметы домашнего обихода");
   });
@@ -269,9 +397,21 @@ describe("renderApp", () => {
     const cardOpener = root.querySelector<HTMLButtonElement>("[data-card-key]")!;
     cardOpener.click();
     expect(root.querySelector(".event-products")?.textContent).toContain("Предметы домашнего обихода");
+    const shell = root.querySelector(".app-shell")!;
+    expect(shell.hasAttribute("inert")).toBe(true);
+    const summary = root.querySelector<HTMLElement>(".event-products > details > summary")!;
+    summary.focus();
+    summary.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    expect(document.activeElement).toBe(root.querySelector(".drawer-close"));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
+    expect(document.activeElement).toBe(summary);
+    summary.click();
+    summary.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", cancelable: true, bubbles: true }));
+    expect(document.activeElement).toBe(summary);
     expect(root.querySelector(".products-dialog")).toBeNull();
     root.querySelector<HTMLElement>(".event-dialog")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     expect(document.activeElement).toBe(cardOpener);
+    expect(shell.hasAttribute("inert")).toBe(false);
 
     renderApp(root, {
       ...model, products,
@@ -283,14 +423,14 @@ describe("renderApp", () => {
     expect(send).toHaveBeenCalledWith({ type: "openExternal", url: "https://честныйзнак.рф/business/projects/children/marking_goods/" });
   });
 
-  it("shows toy names and exclusions in the event without an event URL and refreshes them in place", () => {
+  it("uses the group link after a catalog rename and refreshes exclusions even without an event URL", () => {
     const root = document.createElement("div");
     const send = vi.fn();
     const mounted = mountApp(root, send);
     const state: AppViewModel = { ...model,
       products: { catalog: bundledProducts, kind: "cached", message: "Сохранённая версия" },
-      groups: [{ key: "детские игрушки", name: "Детские игрушки", eventCount: 1, groupUrl: "https://честныйзнак.рф/business/projects/children/" }],
-      events: [{ ...model.events[0], group: "Детские игрушки", url: null }],
+      groups: [{ ...model.groups[0], groupUrl: "https://честныйзнак.рф/business/projects/children/" }],
+      events: [model.events[0]],
     };
     mounted.update(state);
     root.querySelector<HTMLButtonElement>("[data-card-key]")!.click();
@@ -301,8 +441,12 @@ describe("renderApp", () => {
     expect(inline?.textContent).toContain("до 14 лет");
     root.querySelector<HTMLButtonElement>("[data-group-page]")!.click();
     expect(send).toHaveBeenCalledWith({ type: "openExternal", url: "https://честныйзнак.рф/business/projects/children/" });
+    root.querySelector<HTMLDetailsElement>(".event-products details")!.open = true;
+    root.querySelector<HTMLElement>(".event-dialog")!.scrollTop = 160;
     mounted.update({ ...state, products: { ...state.products!, catalog: { ...bundledProducts, groups: bundledProducts.groups.map(group => ({ ...group, conditions: group.conditions + " Уточнение источника" })) } } });
     expect(root.querySelector(".event-products")?.textContent).toContain("Уточнение источника");
+    expect(root.querySelector(".event-products details[open]")).not.toBeNull();
+    expect(root.querySelector(".event-dialog")?.scrollTop).toBe(160);
     expect(send.mock.calls.every(([command]) => command.type === "openExternal")).toBe(true);
   });
 
@@ -312,14 +456,15 @@ describe("renderApp", () => {
     enabledRoot.querySelector<HTMLButtonElement>('[data-action="help"]')!.click();
     enabledRoot.querySelector<HTMLButtonElement>('[data-action="about"]')!.click();
     expect(enabledRoot.querySelector('[data-action="public-history"]')?.parentElement?.textContent)
-      .toBe("Общие данные: история и товарные перечни");
+      .toBe("Загружать общую историю и товарные перечни");
 
     const disabledRoot = document.createElement("div");
     renderApp(disabledRoot, { ...model, about: { ...model.about, publicHistoryEnabled: false } }, vi.fn());
     disabledRoot.querySelector<HTMLButtonElement>('[data-action="help"]')!.click();
     disabledRoot.querySelector<HTMLButtonElement>('[data-action="about"]')!.click();
     expect(disabledRoot.querySelector('[data-action="public-history"]')?.parentElement?.textContent)
-      .toBe("Общие данные: история и товарные перечни");
+      .toBe("Загружать общую историю и товарные перечни");
+    expect(disabledRoot.querySelector(".about-note")?.textContent).toContain("независимо");
   });
   it.each(["all", "none"])("keeps the profile intact when bulk selection is %s", (selection) => {
     const root = document.createElement("div");
@@ -402,6 +547,7 @@ describe("renderApp", () => {
     root.querySelector<HTMLButtonElement>('[data-action="help"]')!.click();
     root.querySelector<HTMLButtonElement>('[data-action="about"]')!.click();
     const dialog = root.querySelector<HTMLElement>(".about-dialog")!;
+    expect(document.activeElement).toBe(dialog.querySelector('[data-action="public-history"]'));
     const logs = dialog.querySelector<HTMLButtonElement>('[data-action="open-logs"]')!;
     logs.focus();
     dialog.scrollTop = 140;
@@ -487,6 +633,8 @@ describe("renderApp", () => {
     expect(root.querySelector<HTMLInputElement>('[data-profile-group="игрушки"]')!.checked).toBe(true);
     root.querySelector<HTMLButtonElement>('[data-profile-sector="toys"]')!.click();
     root.querySelector<HTMLButtonElement>('[data-action="profile-save"]')!.click();
+    mounted.update({ ...profiled, selectedGroups: ["игрушки"], hasSelectedGroups: true, selectionRevision: 2,
+      profile: { ...profiled.profile, selectedSectors: ["toys"], manualGroups: { игрушки: true } } });
     expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: "saveProfile", sectors: ["toys"], manualGroups: { "игрушки": true },
     }));
@@ -513,6 +661,93 @@ describe("renderApp", () => {
       groups: [{ ...model.groups[0], key: "новые игрушки", name: "Новые игрушки" }, model.groups[1]],
     } as AppViewModel);
     expect(root.querySelector<HTMLInputElement>('[data-group="новые игрушки"]')!.checked).toBe(true);
+  });
+
+  it("keeps a failed draft separate, previews categories and commits only after confirmation", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const send = vi.fn().mockResolvedValueOnce({ ok: false, message: "Запись отклонена" })
+      .mockResolvedValueOnce({ ok: true, message: null });
+    const mounted = mountApp(root, send);
+    const profile = { ...model.profile, roles: [{ id: "producer", label: "Производство", categories: ["marking"] as const }],
+      sectors: [{ id: "toys", label: "Магазин", activeGroupCount: 2, groupKeys: ["игрушки", "обувь"] }],
+      selectedRoles: ["producer"], roleCategories: ["marking"] as const };
+    const saved = { ...model, profile, hasSelectedGroups: true, selectedGroups: ["обувь"] };
+    mounted.update(saved);
+    root.querySelector<HTMLButtonElement>('[data-action="profile"]')!.click();
+    const role = root.querySelector<HTMLButtonElement>("[data-profile-role]")!;
+    role.focus();
+    role.click();
+    expect(document.activeElement).toBe(role);
+    root.querySelector<HTMLButtonElement>("[data-profile-sector]")!.click();
+    expect(root.querySelector(".profile-total")?.textContent).toContain("2 группы");
+    expect(root.querySelector(".profile-total")?.textContent).toContain("Розничная продажа");
+    const save = root.querySelector<HTMLButtonElement>('[data-action="profile-save"]')!;
+    save.click();
+    expect(save.disabled).toBe(true);
+    mounted.update({ ...saved, groups: saved.groups.map(group => ({ ...group, eventCount: group.eventCount + 1 })) });
+    expect(root.querySelector('[data-action="profile-save"]')).toBe(save);
+    expect(root.querySelectorAll(".event-row")).toHaveLength(1);
+    await Promise.resolve();
+    expect(root.querySelector(".profile-error")?.textContent).toContain("1 группа");
+    expect(root.querySelectorAll("[data-profile-group]:checked")).toHaveLength(2);
+    expect(save.textContent).toBe("Повторить");
+    expect(root.querySelectorAll(".event-row")).toHaveLength(1);
+    save.click();
+    mounted.update({ ...saved, selectionRevision: 2, selectedGroups: ["игрушки", "обувь"],
+      profile: { ...profile, roleCategories: [], selectedRoles: [], selectedSectors: ["toys"] } });
+    await Promise.resolve();
+    expect(root.querySelector(".profile-dialog")).toBeNull();
+    expect(root.querySelectorAll('[data-category][aria-pressed="true"]')).toHaveLength(2);
+    expect(root.querySelectorAll(".event-row")).toHaveLength(2);
+    root.remove();
+  });
+
+  it("undoes a group choice without pinning a sector default as a manual override", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const send = vi.fn().mockResolvedValue({ ok: true, message: null });
+    const mounted = mountApp(root, send);
+    const profile = { ...model.profile, selectedSectors: ["store"], manualGroups: { обувь: false },
+      sectors: [{ id: "store", label: "Магазин", activeGroupCount: 2, groupKeys: ["игрушки", "обувь"] }] };
+    mounted.update({ ...model, profile, selectedGroups: ["игрушки"], hasSelectedGroups: true });
+    root.querySelector<HTMLInputElement>('[data-group="игрушки"]')!.click();
+    mounted.update({ ...model, selectionRevision: 1, profile: { ...profile, manualGroups: { обувь: false, игрушки: false } } });
+    await Promise.resolve();
+    root.querySelector<HTMLButtonElement>(".toast-action")!.click();
+    expect(send).toHaveBeenLastCalledWith({
+      type: "saveProfile", roles: [], sectors: ["store"], groups: ["игрушки"], manualGroups: { обувь: false }, selectionRevision: 2,
+    });
+    expect(root.querySelector<HTMLInputElement>('[data-group="игрушки"]')!.checked).toBe(true);
+    root.remove();
+  });
+
+  it("rolls back instant settings and sidebar selections when writes fail", async () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const send = vi.fn().mockResolvedValue({ ok: false, message: "Не удалось сохранить настройки." });
+    const mounted = mountApp(root, send);
+    mounted.update({ ...model, selectedGroups: ["обувь"], hasSelectedGroups: true });
+    const checkbox = root.querySelector<HTMLInputElement>('[data-group="игрушки"]')!;
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    await Promise.resolve();
+    expect(root.querySelector<HTMLInputElement>('[data-group="игрушки"]')?.checked).toBe(false);
+    root.querySelector<HTMLButtonElement>('[data-action="about"]')!.click();
+    const shared = root.querySelector<HTMLInputElement>('[data-action="public-history"]')!;
+    shared.click();
+    expect(shared.getAttribute("aria-disabled")).toBe("true");
+    shared.click();
+    expect(send.mock.calls.filter(([command]) => command.type === "setPublicHistory")).toHaveLength(1);
+    await Promise.resolve();
+    expect(shared.checked).toBe(true);
+    expect(shared.hasAttribute("aria-disabled")).toBe(false);
+    expect(root.querySelector<HTMLElement>(".toast")?.hidden).toBe(true);
+    expect(root.querySelector(".about-dialog [role=alert]")?.textContent).toContain("Не удалось сохранить");
+    expect(document.activeElement).toBe(shared);
+    shared.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(root.querySelector(".about-dialog")).toBeNull();
+    root.remove();
   });
 
   it("preserves the focused open profile details on status updates", () => {
@@ -547,6 +782,28 @@ describe("renderApp", () => {
     expect(document.documentElement.style.zoom).toBe("");
   });
 
+  it("blocks repeated checks until the product list finishes and shows the actual fallback", () => {
+    const root = document.createElement("div");
+    const send = vi.fn();
+    const mounted = mountApp(root, send);
+    const status = { kind: "error" as const, message: "Источник недоступен", source: "Встроенная версия" };
+    mounted.update({ ...model, status: { ...status, productsChecking: true } });
+    const check = root.querySelector<HTMLButtonElement>('[data-action="refresh"]')!;
+    expect(check.textContent).toContain("Проверяем перечни");
+    expect(check.textContent).toContain("Источник недоступен");
+    expect(check.textContent).toContain("Встроенная версия");
+    check.click();
+    expect(send).not.toHaveBeenCalled();
+    const failed = { ...products, kind: "error" as const };
+    mounted.update({ ...model, status, products: failed });
+    expect(check.textContent).toContain("Календарь · Проверить");
+    expect(check.textContent).toContain("Перечни не обновлены");
+    check.click();
+    expect(send).toHaveBeenCalledWith({ type: "refresh" });
+    mounted.update({ ...model, about: { ...model.about, publicHistoryEnabled: false }, products: failed });
+    expect(check.textContent).not.toContain("Перечни не обновлены");
+  });
+
   it("separates the snapshot date from the last successful check and preserves both during filtering", () => {
     const root = document.createElement("div");
     const mounted = mountApp(root, vi.fn());
@@ -558,11 +815,16 @@ describe("renderApp", () => {
     root.querySelector<HTMLButtonElement>('[data-select-groups="none"]')!.click();
     expect(root.querySelector(".status-copy")!.textContent).toContain("Данные от 02.09.2026, 10:00");
     expect(root.querySelector(".status-copy")!.textContent).toContain("Проверено 10.09.2026, 11:45");
-    expect(root.querySelector(".feed-status")!.textContent).toContain("Показано 0 из 2");
+    expect(root.querySelector(".feed-status")!.textContent).toContain("По фильтрам 0 из 2");
     mounted.update({ ...checked, status: { kind: "error", message: "Не удалось обновить", checkedAt: "10.09.2026, 11:45" } });
     expect(root.querySelector(".status-copy strong")!.textContent).toBe("Не удалось обновить");
     expect(root.querySelector(".status-copy")!.textContent).toContain("Последняя попытка 10.09.2026, 11:45");
     expect(root.querySelector(".status-copy")!.textContent).not.toContain("Проверено");
+    mounted.update({ ...checked, status: { kind: "checking", message: "Проверяем обновления…", checkedAt: "10.09.2026, 11:45" } });
+    expect(root.querySelector(".status-copy")!.textContent).not.toContain("11:45");
+    expect(root.querySelector(".status-copy")!.textContent).toContain("Данные от 02.09.2026, 10:00");
+    mounted.update({ ...checked, status: { kind: "updated", message: "Обновлено", checkedAt: "10.09.2026, 11:47" } });
+    expect(root.querySelector(".status-copy")!.textContent).toContain("Проверено 10.09.2026, 11:47");
     mounted.update({ ...checked, status: { kind: "error", message: "Не удалось обновить" } });
     expect(root.querySelector(".status-copy")!.textContent).not.toContain("Ещё не проверено");
     expect(root.querySelector(".status-copy")!.textContent).not.toContain("Проверено");
@@ -606,7 +868,7 @@ describe("renderApp", () => {
     expect(root.querySelectorAll("[data-year-direction]")).toHaveLength(2);
     expect(root.querySelectorAll("article.feed-card")).toHaveLength(2);
     expect(root.querySelectorAll(".event-row")).toHaveLength(2);
-    expect(root.querySelector(".feed-status")?.textContent).toContain("Показано 2 из 2");
+    expect(root.querySelector(".feed-status")?.textContent).toContain("По фильтрам 2 из 2");
     expect(root.querySelector(".filter-summary")?.textContent).toContain("2 категории");
   });
 
@@ -615,12 +877,17 @@ describe("renderApp", () => {
     renderApp(root, model, vi.fn());
 
     const groupSection = root.querySelector<HTMLElement>('[data-section="groups"]');
+    expect(groupSection?.querySelector<HTMLInputElement>('[data-filter="group-query"]')?.labels?.length).toBe(1);
     expect(Array.from(groupSection?.querySelectorAll("button") ?? [], (button) => button.textContent?.trim())).toEqual([
-      "Только мои",
-      "Все",
-      "Выбрать все",
-      "Снять все",
+      "Мой профиль",
+      "Временный отбор",
+      "Выбрать все 2",
+      "Снять все 2",
     ]);
+    root.querySelector<HTMLButtonElement>('[data-group-mode="mine"]')!.click();
+    expect(root.querySelector(".feed-empty")?.textContent).toContain("В профиле пока нет групп");
+    root.querySelector<HTMLButtonElement>(".feed-empty button")!.click();
+    expect(root.querySelectorAll(".event-row")).toHaveLength(2);
   });
 
   it("opens the changes view for a host notification", () => {
@@ -635,18 +902,178 @@ describe("renderApp", () => {
     expect(send).toHaveBeenCalledWith({ type: "openChanges", batchId: "batch-1" });
   });
 
+  it("defers a notification link while the user is editing a profile", async () => {
+    const root = document.createElement("div");
+    const send = vi.fn();
+    const mounted = mountApp(root, send);
+    mounted.update(model);
+    root.querySelector<HTMLButtonElement>('[data-action="profile"]')!.click();
+    const group = root.querySelector<HTMLInputElement>("[data-profile-group]")!;
+    group.click();
+    mounted.openChanges("picked");
+    expect(root.querySelector("[data-profile-group]")).toBe(group);
+    expect(group.checked).toBe(true);
+    expect(root.querySelector(".dialog-feedback")?.textContent).toContain("после");
+    expect(send).not.toHaveBeenCalled();
+    root.querySelector<HTMLButtonElement>('[data-action="profile-skip"]')!.click();
+    await Promise.resolve();
+    expect(send).toHaveBeenCalledWith({ type: "openChanges", batchId: "picked" });
+    expect(root.querySelector<HTMLElement>(".changes-view")?.hidden).toBe(false);
+  });
+
+  it("shows a background notice as soon as the current dialog is closed", async () => {
+    const root = document.createElement("div");
+    const mounted = mountApp(root, vi.fn());
+    mounted.update(model);
+    root.querySelector<HTMLButtonElement>('[data-action="about"]')!.click();
+    mounted.update({ ...model, updateNotice: {
+      batchId: "background", counts: { moved: 0, added: 1, changed: 0, removed: 0, total: 1 }, mineCount: 0, othersCount: 1,
+      items: [{ kind: "added", title: "Игрушки", detail: "01.10.2026", stage: "Старт", changedFields: [], mine: false }],
+    } });
+    expect(root.querySelector(".update-dialog")).toBeNull();
+    root.querySelector<HTMLButtonElement>(".about-dialog .dialog-actions button:last-child")!.click();
+    await Promise.resolve();
+    expect(root.querySelector(".update-dialog")?.textContent).toContain("Игрушки");
+  });
+
+  it("explains an empty recent history without proposing an empty archive", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    renderApp(root, model, vi.fn());
+    root.querySelector<HTMLInputElement>('[data-filter="changed"]')!.click();
+    expect(root.querySelector(".feed-empty")?.textContent).toContain("История пока пуста");
+    expect(root.querySelector(".feed-empty button")).toBeNull();
+    root.remove();
+  });
+
+  it("keeps the query and the empty selection after hiding its only past match", () => {
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => { callback(0); return 1; });
+    try {
+      const root = document.createElement("div");
+      renderApp(root, { ...model, events: [{ ...model.events[0], start: "2026-08-29" }, model.events[1]] }, vi.fn());
+      const past = root.querySelector<HTMLInputElement>('[data-filter="past"]')!;
+      past.checked = true;
+      past.dispatchEvent(new Event("change"));
+      const query = root.querySelector<HTMLInputElement>('[data-filter="query"]')!;
+      query.value = "игрушки";
+      query.dispatchEvent(new Event("input"));
+      expect(root.querySelectorAll(".event-row")).toHaveLength(1);
+      past.checked = false;
+      past.dispatchEvent(new Event("change"));
+      expect(query.value).toBe("игрушки");
+      expect(root.querySelectorAll(".event-row")).toHaveLength(0);
+      expect(root.querySelectorAll(".print-actions button:disabled")).toHaveLength(3);
+      expect(root.querySelector(".feed-empty")?.textContent).toContain("Показать прошедшие");
+    } finally { frame.mockRestore(); }
+  });
+
+  it("keeps group search separate from selection and narrows temporarily with one action", () => {
+    const root = document.createElement("div");
+    const send = vi.fn();
+    renderApp(root, { ...model, selectedGroups: ["игрушки", "обувь"], hasSelectedGroups: true }, send);
+    const groupQuery = root.querySelector<HTMLInputElement>('[data-filter="group-query"]')!;
+    groupQuery.value = "игр";
+    groupQuery.dispatchEvent(new Event("input"));
+    expect(root.querySelector(".group-summary")?.textContent).toContain("1 из 2 · выбрано 2");
+    expect(root.querySelectorAll(".event-row")).toHaveLength(2);
+    root.querySelector<HTMLButtonElement>("[data-only-group]")!.click();
+    expect(root.querySelector('[data-group-mode="all"]')?.getAttribute("aria-pressed")).toBe("true");
+    root.querySelector<HTMLButtonElement>('[data-action="export-calendar"]')!.click();
+    expect(send.mock.calls).toEqual([[{ type: "exportCalendar", eventIds: ["1"] }]]);
+    root.querySelector<HTMLButtonElement>('[data-group-mode="mine"]')!.click();
+    expect(root.querySelectorAll(".event-row")).toHaveLength(2);
+    root.querySelector<HTMLButtonElement>('[data-group-mode="all"]')!.click();
+    expect(root.querySelectorAll(".event-row")).toHaveLength(1);
+    root.querySelector<HTMLButtonElement>('[data-action="reset-filters"]')!.click();
+    expect(groupQuery.value).toBe("");
+  });
+
+  it("distinguishes ongoing periods from new events when both share today's tile", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    renderApp(root, { ...model, events: [
+      { ...model.events[0], start: "2025-09-01", end: model.today },
+      { ...model.events[1], start: model.today },
+    ] }, vi.fn());
+    const tile = root.querySelector<HTMLButtonElement>(".upcoming-tile")!;
+    expect(tile.textContent).toContain("продолжается · 1");
+    tile.click();
+    expect(document.activeElement?.getAttribute("data-date")).toBe(model.today);
+    root.remove();
+  });
+
+  it("shows a period from the source once and keeps the original text near its dates", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const event = { ...model.events[0], start: "2025-09-01", end: "2026-10-01",
+      description: "Для учёта  сканеров до 31 августа.", url: "https://честныйзнак.рф/a" };
+    renderApp(root, { ...model, events: [event], eventCount: 1 }, vi.fn());
+    root.querySelector<HTMLButtonElement>('[data-upcoming-date="2026-09-02"]')!.click();
+    expect(root.querySelector<HTMLDetailsElement>(".ongoing")?.open).toBe(true);
+    expect(root.querySelector(".upcoming-relative")?.textContent).toBe("продолжается");
+    const query = root.querySelector<HTMLInputElement>('[data-filter="query"]')!;
+    query.value = "игр";
+    query.dispatchEvent(new Event("input"));
+    expect(root.querySelector(".card-title > span mark")?.textContent).toBe("Игр");
+    query.value = "учета сканеров";
+    query.dispatchEvent(new Event("input"));
+    expect(root.querySelector(".event-row mark")?.textContent).toBe("учёта  сканеров");
+    expect(root.querySelector(".match-fragment")?.textContent).toContain("В описании");
+    const details = root.querySelector<HTMLButtonElement>(".card-details")!;
+    expect(details.getAttribute("aria-label")).toMatch(/^Подробнее.*Игрушки.*01.09.2025/);
+    details.click();
+    expect(root.querySelector(".drawer-period")?.textContent).toContain("Период в календаре ЧЗ");
+    expect(root.querySelector(".drawer-period")?.textContent).toContain("01.09.2025 – 01.10.2026");
+    expect(root.querySelector(".drawer-description")?.textContent).toBe(event.description);
+    expect(root.querySelector(".drawer-event h3")).toBeNull();
+    root.querySelector<HTMLButtonElement>(".drawer-close")!.click();
+    const past = root.querySelector<HTMLInputElement>('[data-filter="past"]')!;
+    past.checked = true;
+    past.dispatchEvent(new Event("change"));
+    expect(root.querySelector(".ongoing")).toBeNull();
+    expect(root.querySelector(".feed-day.is-past")).toBeNull();
+    expect(root.querySelectorAll(".event-row")).toHaveLength(1);
+    root.querySelector<HTMLButtonElement>('.upcoming-tile')!.click();
+    expect(document.activeElement?.closest(".feed-day")?.getAttribute("data-date")).toBe(event.start);
+    expect(query.value).toBe("учета сканеров");
+    root.remove();
+  });
+
+  it("starts a new search and a reset at the top of a long calendar without moving on service updates", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const mounted = mountApp(root, vi.fn());
+    mounted.update(model);
+    const pane = root.querySelector<HTMLElement>(".content")!;
+    pane.style.overflowY = "auto";
+    pane.scrollTop = 3200;
+    mounted.update({ ...model, status: { kind: "checking", message: "Проверка" } });
+    expect(pane.scrollTop).toBe(3200);
+    const search = root.querySelector<HTMLInputElement>('[data-filter="query"]')!;
+    search.value = "Обувь";
+    search.dispatchEvent(new Event("input"));
+    expect(pane.scrollTop).toBe(0);
+    pane.scrollTop = 180;
+    root.querySelector<HTMLButtonElement>('[data-action="reset-filters"]')!.click();
+    expect(pane.scrollTop).toBe(0);
+    root.remove();
+  });
+
   it("exports exactly the events visible after filters", () => {
     const root = document.createElement("div");
     const send = vi.fn();
     renderApp(root, model, send);
     const query = root.querySelector<HTMLInputElement>('[data-filter="query"]');
     if (query) {
+      query.value = "И";
+      query.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(root.querySelector(".feed-status")?.textContent).toContain("ещё один символ");
       query.value = "Игрушки";
       query.dispatchEvent(new Event("input", { bubbles: true }));
     }
 
     const exportButton = root.querySelector<HTMLButtonElement>('[data-action="export-calendar"]');
-    expect(exportButton?.textContent).toBe("Экспортировать · 1");
+    expect(exportButton?.textContent).toBe("Сохранить ICS · 1");
     exportButton?.click();
 
     expect(send).toHaveBeenCalledWith({ type: "exportCalendar", eventIds: ["1"] });
@@ -687,18 +1114,18 @@ describe("renderApp", () => {
 
     expect(root.querySelectorAll(".feed-day")).toHaveLength(90);
     expect(root.querySelectorAll(".event-row")).toHaveLength(90);
-    expect(root.querySelector(".feed-status")?.textContent).toContain("Показано 90 из 95");
-    expect(root.querySelector('[data-action="load-more"]')?.textContent).toBe("Показать ещё 5 из 5");
+    expect(root.querySelector(".feed-status")?.textContent).toContain("По фильтрам 95 из 95 · На экране 90");
+    expect(root.querySelector('[data-action="load-more"]')?.textContent).toBe("Показать ещё 5 дат · 5 событий");
 
     root.querySelector<HTMLButtonElement>('[data-action="load-more"]')?.click();
 
     expect(root.querySelectorAll(".feed-day")).toHaveLength(95);
     expect(root.querySelectorAll(".event-row")).toHaveLength(95);
-    expect(root.querySelector(".feed-status")?.textContent).toContain("Показано 95 из 95");
+    expect(root.querySelector(".feed-status")?.textContent).toContain("По фильтрам 95 из 95");
     expect(root.querySelector('[data-action="load-more"]')).toBeNull();
   });
 
-  it("renders Upcoming by date, expands its window and ignores the text search", () => {
+  it("renders Upcoming by date, expands its window and uses the text search", () => {
     const root = document.createElement("div");
     const dates = ["2026-10-17", "2026-10-18", "2026-10-19", "2026-10-20", "2026-10-21"];
     const groups = ["БАД", "Вода", "Игрушки", "Обувь"];
@@ -726,7 +1153,11 @@ describe("renderApp", () => {
     expect(firstUpcoming?.querySelector(".upcoming-count")?.textContent).toBe("4 события");
     expect(firstUpcoming?.textContent).not.toContain("4 группы");
     expect(firstUpcoming?.textContent).toContain("ещё 1 группа");
-    expect(root.querySelector(".upcoming-more")?.textContent).toContain("ещё 1 в ленте");
+    expect(root.querySelector(".upcoming-more")?.textContent).toContain("Ещё 1 дата");
+    const fifth = root.querySelector<HTMLElement>('[data-date="2026-10-21"]')!;
+    fifth.scrollIntoView = vi.fn();
+    root.querySelector<HTMLButtonElement>(".upcoming-more")!.click();
+    expect(fifth.scrollIntoView).toHaveBeenCalled();
 
     const target = root.querySelector<HTMLElement>('[data-date="2026-10-17"]');
     const scrollIntoView = vi.fn();
@@ -740,7 +1171,7 @@ describe("renderApp", () => {
       search.dispatchEvent(new Event("input", { bubbles: true }));
     }
     expect(root.querySelector(".feed-empty")).not.toBeNull();
-    expect(root.querySelectorAll(".upcoming-tile")).toHaveLength(4);
+    expect(root.querySelectorAll(".upcoming-tile")).toHaveLength(0);
   });
 
   it("keeps group selection local and sends only normalized group keys", () => {
@@ -759,7 +1190,7 @@ describe("renderApp", () => {
     expect(send).toHaveBeenCalledWith({ type: "setGroups", groups: ["игрушки"], selectionRevision: 1 });
     expect(root.querySelector('[data-event-id="1"]')).not.toBeNull();
     expect(root.querySelector('[data-event-id="2"]')).toBeNull();
-    expect(root.querySelector(".feed-status")?.textContent).toContain("Показано 1 из 2");
+    expect(root.querySelector(".feed-status")?.textContent).toContain("По фильтрам 1 из 2");
   });
 
   it("keeps a new-group banner visible across other filters and remembers a local hide across updates", () => {
@@ -824,7 +1255,7 @@ describe("renderApp", () => {
         { key: "лекарства", name: "Лекарства", eventCount: 1 },
       ],
       profile: {
-        roles: [{ id: "retail", label: "Розница" }, { id: "producer", label: "Производство или импорт" }],
+        roles: [{ id: "retail", label: "Розница", categories: ["retail"] }, { id: "producer", label: "Производство или импорт", categories: ["marking"] }],
         sectors: [
           { id: "food", label: "Продукты", activeGroupCount: 1, groupKeys: ["бад"] },
           { id: "pharma", label: "Аптека", activeGroupCount: 2, groupKeys: ["бад", "лекарства"] },
@@ -872,7 +1303,7 @@ describe("renderApp", () => {
     const groupedModel = {
       ...model,
       eventCount: 2,
-      groups: [{ key: "бад", name: "БАД", eventCount: 2, goodsUrl: "https://честныйзнак.рф/business/projects/grocery/mark_goods/?from=calendar#details" }],
+      groups: [{ key: "бад", name: "БАД", eventCount: 2, groupUrl: "https://честныйзнак.рф/a", goodsUrl: "https://честныйзнак.рф/business/projects/grocery/mark_goods/?from=calendar#details" }],
       events: [
         { ...model.events[0], id: "same-a", start: "2026-09-10", group: "БАД", url: "https://честныйзнак.рф/a" },
         { ...model.events[1], id: "same-b", start: "2026-09-10", group: "БАД", description: "Полное описание", period: "с 10 сентября", url: "https://честныйзнак.рф/business/projects/grocery?from=calendar#details" },
@@ -895,6 +1326,10 @@ describe("renderApp", () => {
     expect(root.querySelector(".event-dialog")?.textContent).toContain("Полное описание");
     expect(root.querySelector(".event-dialog a")).toBeNull();
 
+    const sources = Array.from(root.querySelectorAll("[data-source-event-id]"), button => button.getAttribute("aria-label"));
+    expect(new Set(sources).size).toBe(2);
+    expect(sources.every(label => label?.startsWith("Открыть источник"))).toBe(true);
+    expect(root.querySelector(".drawer-group-actions [data-group-page]")).toBeNull();
     root.querySelector<HTMLButtonElement>('[data-source-event-id="same-b"]')?.click();
     expect(send).toHaveBeenCalledWith({ type: "openExternal", url: "https://честныйзнак.рф/business/projects/grocery?from=calendar#details" });
 
@@ -982,6 +1417,18 @@ describe("renderApp", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it("describes a changed end in the badge and uses the same period change as the check", () => {
+    const root = document.createElement("div");
+    const entry = { kind: "moved" as const, checkedAt: "2026-09-02T02:30:00+03:00",
+      previousStart: "2025-02-25", previousEnd: "2027-02-28",
+      periodChange: "Окончание: 28.02.2027 → 29.12.2026", previousStage: null, previousDescription: null, changedFields: [] };
+    const event = { ...model.events[0], start: "2025-02-25", end: "2026-12-29", history: [entry], recentChange: entry };
+    renderApp(root, { ...model, events: [event], eventCount: 1 }, vi.fn());
+    expect(root.querySelector(".change-badge")?.textContent).toBe("изменено окончание");
+    root.querySelector<HTMLButtonElement>(".card-details")!.click();
+    expect(root.querySelector(".event-history-item")?.textContent).toBe("02.09.2026 — " + entry.periodChange);
+  });
+
   it("renders event history newest first in the drawer", () => {
     const root = document.createElement("div");
     const eventWithHistory = {
@@ -989,7 +1436,7 @@ describe("renderApp", () => {
       id: "history-event",
       start: "2026-10-01",
       history: [
-        { kind: "moved" as const, checkedAt: "2026-09-02T10:00:00+03:00", previousStart: "2026-09-15", previousEnd: null, previousStage: null, previousDescription: null, changedFields: [] },
+        { kind: "moved" as const, checkedAt: "2026-09-02T10:00:00+03:00", previousStart: "2026-09-15", previousEnd: null, periodChange: "15.09.2026 → 01.10.2026", previousStage: null, previousDescription: null, changedFields: [] },
         { kind: "changed" as const, checkedAt: "2026-08-20T09:30:00+03:00", previousStart: null, previousEnd: null, previousStage: "Прежний этап", previousDescription: "Прежнее описание", changedFields: [] },
         { kind: "added" as const, checkedAt: "2026-08-01T08:00:00+03:00", previousStart: null, previousEnd: null, previousStage: null, previousDescription: null, changedFields: [] },
       ],
@@ -999,9 +1446,9 @@ describe("renderApp", () => {
     root.querySelector<HTMLButtonElement>("[data-card-key]")?.click();
 
     const items = Array.from(root.querySelectorAll<HTMLElement>(".event-history-item")).map((item) => item.textContent);
-    expect(root.querySelector(".event-history")?.textContent).toContain("Проверено: 02.09.2026, 10:00");
+    expect(root.querySelector(".event-history")?.textContent).toContain("Данные от 02.09.2026, 10:00");
     expect(items).toEqual([
-      "02.09.2026 — перенесено с 15.09.2026 на 01.10.2026",
+      "02.09.2026 — 15.09.2026 → 01.10.2026",
       "20.08.2026 — изменена формулировка",
       "01.08.2026 — добавлено",
     ]);
@@ -1089,6 +1536,9 @@ describe("renderApp", () => {
     expect(menu?.hidden).toBe(true);
     expect(document.activeElement).toBe(current);
 
+    current?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    options.at(-1)?.click();
+    expect(document.activeElement).toBe(current);
     current?.click();
     root.querySelector<HTMLButtonElement>('[data-action="refresh"]')?.click();
     expect(menu?.hidden).toBe(true);
@@ -1174,6 +1624,21 @@ describe("renderApp", () => {
     expect(root.querySelector('[data-category="marking"] .filter-count')?.textContent).toBe("1");
   });
 
+  it("moves focus through available years without committing until activation", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    renderApp(root, model, vi.fn());
+    const current = root.querySelector<HTMLButtonElement>("[data-year-current]")!;
+    current.click();
+    expect(document.activeElement).toBe(root.querySelector('[data-year="2026"]'));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(document.activeElement).toBe(root.querySelector('[data-year="2027"]'));
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(current.textContent).toBe("2026");
+    expect(document.activeElement).toBe(current);
+    root.remove();
+  });
+
   it("reveals past events when an old year is chosen from the compact navigator", () => {
     const root = document.createElement("div");
     renderApp(root, {
@@ -1246,6 +1711,37 @@ describe("renderApp", () => {
     expect(target.scrollIntoView).not.toHaveBeenCalled();
   });
 
+  it("respects reduced motion for a programmatic jump", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("reduced-motion"), addEventListener: vi.fn() }));
+    try {
+      const root = document.createElement("div");
+      renderApp(root, model, vi.fn());
+      const target = root.querySelector<HTMLElement>('[data-date="2027-01-01"]')!;
+      target.scrollIntoView = vi.fn();
+      root.querySelector<HTMLButtonElement>('[data-upcoming-date="2027-01-01"]')!.click();
+      expect(target.scrollIntoView).toHaveBeenCalledWith({ behavior: "instant", block: "center" });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("restores each section and the repeated tour to its own scroll position", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    renderApp(root, model, vi.fn());
+    const content = root.querySelector<HTMLElement>(".content")!;
+    content.style.overflowY = "auto";
+    content.scrollTop = 850;
+    root.querySelector<HTMLButtonElement>('[data-view="changes"]')!.click();
+    expect(content.scrollTop).toBe(0);
+    content.scrollTop = 125;
+    root.querySelector<HTMLButtonElement>('[data-view="calendar"]')!.click();
+    expect(content.scrollTop).toBe(850);
+    root.querySelector<HTMLButtonElement>('[data-action="guide"]')!.click();
+    content.scrollTop = 30;
+    root.querySelector<HTMLElement>(".guide-dialog")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(content.scrollTop).toBe(850);
+    root.remove();
+  });
+
   it("smoothly returns to today after toggling past events", () => {
     const root = document.createElement("div");
     const scrolledElements: HTMLElement[] = [];
@@ -1305,19 +1801,69 @@ describe("renderApp", () => {
     expect(root.querySelector('[data-event-id="1"]')).toBeNull();
     expect(root.querySelector(".about-dialog")).not.toBeNull();
   });
-  it("shows a host failure as a non-blocking toast for five seconds", () => {
+  it("keeps the most recent error until dismissed regardless of earlier timers", () => {
     vi.useFakeTimers();
-    const root = document.createElement("div");
-    renderApp(root, { ...model, toast: { kind: "error", message: "Не удалось скопировать ссылку.", action: null, batchId: null } }, vi.fn());
-
-    const toast = root.querySelector<HTMLElement>(".toast");
-    expect(toast?.hidden).toBe(false);
-    expect(toast?.textContent).toBe("Не удалось скопировать ссылку.");
-
-    vi.advanceTimersByTime(5_000);
-    expect(toast?.hidden).toBe(true);
-    vi.useRealTimers();
+    try {
+      const root = document.createElement("div");
+      const mounted = mountApp(root, vi.fn());
+      const toast = { kind: "success" as const, message: "Готово", action: null, batchId: null };
+      mounted.update({ ...model, toast });
+      mounted.update({ ...model, toast: { ...toast, kind: "error", message: "Первая" } });
+      vi.advanceTimersByTime(3_500);
+      mounted.update({ ...model, toast: { ...toast, kind: "error", message: "Вторая" } });
+      vi.advanceTimersByTime(6_000);
+      const current = root.querySelector<HTMLElement>(".toast")!;
+      expect(current.hidden).toBe(false);
+      expect(current.textContent).toContain("Вторая");
+      current.querySelector("button")!.click();
+      expect(current.hidden).toBe(true);
+    } finally { vi.useRealTimers(); }
   });
+
+  it("serializes file dialogs, confirms the filename and count, and never reports a cancelled save as successful", async () => {
+    const root = document.createElement("div");
+    const send = vi.fn().mockResolvedValueOnce({ ok: false, message: "Не удалось записать" })
+      .mockResolvedValueOnce({ ok: true, message: "выборка.ics" })
+      .mockResolvedValueOnce({ ok: true, message: null });
+    renderApp(root, model, send);
+    const save = root.querySelector<HTMLButtonElement>('[data-action="export-calendar"]')!;
+    save.click();
+    save.click();
+    expect(send).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    const result = root.querySelector<HTMLElement>(".export-result")!;
+    expect(result.closest(".calendar-controls")).not.toBeNull();
+    expect(result.querySelector("button")?.textContent).toBe("Повторить");
+    expect(result.textContent).toContain("Не удалось записать");
+    result.querySelector<HTMLButtonElement>("button")!.click();
+    expect(result.textContent).not.toContain("Не удалось");
+    await Promise.resolve();
+    expect(result.textContent).toContain("выборка.ics");
+    expect(result.textContent).toContain("2 события");
+    root.querySelector<HTMLButtonElement>('[data-action="save-calendar-pdf"]')!.click();
+    await Promise.resolve();
+    expect(result.textContent).not.toContain("выборка.ics");
+    expect(result.textContent).not.toContain("Сохранено");
+    expect(save.disabled).toBe(false);
+  });
+
+  it("reports both copy failure and confirmed retry inside the active dialog", async () => {
+    const root = document.createElement("div");
+    const send = vi.fn().mockResolvedValueOnce({ ok: false, message: "Буфер занят" })
+      .mockResolvedValueOnce({ ok: true, message: null });
+    renderApp(root, model, send);
+    root.querySelector<HTMLButtonElement>('[data-action="support"]')!.click();
+    const button = root.querySelector<HTMLButtonElement>('[data-action="copy-support"]')!;
+    button.click();
+    await Promise.resolve();
+    const dialog = root.querySelector(".support-dialog")!;
+    expect(dialog.textContent).toContain("Буфер занят");
+    button.click();
+    await Promise.resolve();
+    expect(dialog.textContent).not.toContain("Буфер занят");
+    expect(dialog.textContent).toContain("Ссылка скопирована");
+  });
+
   it("renders category controls as a color legend with non-color selected state", () => {
     const root = document.createElement("div");
     renderApp(root, model, vi.fn());
@@ -1326,6 +1872,28 @@ describe("renderApp", () => {
     expect(retail?.getAttribute("aria-pressed")).toBe("true");
     expect(retail?.querySelector<HTMLElement>(".legend-swatch")?.style.backgroundColor).toContain("--category-current-retail");
     expect(retail?.querySelector(".legend-check")?.textContent).toBe("✓");
+  });
+
+  it("skips long filters and keeps focus on a toggled item", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const mounted = mountApp(root, vi.fn());
+    mounted.update(model);
+    root.querySelector<HTMLButtonElement>('[data-action="skip-to-search"]')!.click();
+    expect(document.activeElement).toBe(root.querySelector('[data-filter="query"]'));
+    root.querySelector<HTMLButtonElement>('[data-action="skip-to-filters"]')!.click();
+    expect(document.activeElement).toBe(root.querySelector('[data-filter="group-query"]'));
+    const category = root.querySelector<HTMLButtonElement>('[data-category="marking"]')!;
+    category.focus();
+    category.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    expect(document.activeElement).toBe(category);
+    const group = root.querySelector<HTMLInputElement>('[data-group="обувь"]')!;
+    group.focus();
+    group.click();
+    expect(document.activeElement).toBe(root.querySelector('[data-group="обувь"]'));
+    mounted.update({ ...model, status: { kind: "checking", message: "Проверка" } });
+    expect(document.activeElement).toBe(root.querySelector('[data-group="обувь"]'));
+    root.remove();
   });
 
   it("supports keyboard category filtering and hides matching events", () => {
@@ -1383,7 +1951,7 @@ describe("renderApp", () => {
     historyBatch?.querySelector<HTMLButtonElement>("[data-copy-batch]")?.click();
     expect(send).toHaveBeenCalledWith({ type: "copyBatch", batchId: "batch-1" });
     root.querySelector<HTMLButtonElement>('[data-view="changes"]')?.click();
-    expect(send).toHaveBeenCalledWith({ type: "markHistorySeen" });
+    expect(send).toHaveBeenCalledWith({ type: "markHistorySeen", batchIds: ["batch-1"] });
   });
 
   it("renders four change counts and no more than eight notice items", () => {
@@ -1404,6 +1972,7 @@ describe("renderApp", () => {
 
     expect(root.querySelectorAll(".notice-count")).toHaveLength(4);
     expect(root.querySelectorAll(".notice-item")).toHaveLength(8);
+    expect(root.querySelector(".notice-limit")?.textContent).toContain("8 из 14");
     expect(root.querySelector('[data-action="all-changes"]')).not.toBeNull();
     expect(root.querySelector('[data-action="close-notice"]')).not.toBeNull();
     root.querySelector<HTMLButtonElement>('[data-action="copy-notice"]')?.click();
@@ -1423,11 +1992,19 @@ describe("renderApp", () => {
     expect(root.querySelector("#update-title")?.textContent).toBe("Календарь обновлён: 1 изменение по вашим группам, ещё 2 по остальным");
 
     const genericRoot = document.createElement("div");
+    document.body.append(genericRoot);
     renderApp(genericRoot, {
       ...model,
       updateNotice: { batchId: "all", counts: { moved: 0, added: 1, changed: 0, removed: 0, total: 1 }, mineCount: 0, othersCount: 1, items: [{ ...mine, mine: false }] },
     }, vi.fn());
     expect(genericRoot.querySelector("#update-title")?.textContent).toBe("Календарь обновлён");
+    expect(genericRoot.querySelectorAll(".notice-count")).toHaveLength(1);
+    expect(genericRoot.querySelector(".update-dialog")?.textContent).not.toContain("ещё 0");
+    const title = genericRoot.querySelector<HTMLElement>("#update-title")!;
+    expect(document.activeElement).toBe(title);
+    title.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
+    expect(document.activeElement).toBe(genericRoot.querySelector('[data-action="close-notice"]'));
+    genericRoot.remove();
   });
 
   it("opens all changes from a non-blocking other-groups toast", () => {
@@ -1454,6 +2031,40 @@ describe("renderApp", () => {
     root.querySelector<HTMLButtonElement>(".toast-action")?.click();
     expect(root.querySelector<HTMLElement>(".changes-view")?.hidden).toBe(false);
     expect(send).toHaveBeenCalledWith({ type: "openChanges", batchId: "others" });
+  });
+
+  it("limits both copied items and read receipts to the active history scope", () => {
+    const root = document.createElement("div");
+    const send = vi.fn();
+    const mine = { kind: "changed" as const, title: "Игрушки", detail: "01.10.2026", stage: "Старт",
+      changedFields: [{ field: "description" as const, previous: "Было", current: "Стало" }], mine: true, groupKey: "игрушки" };
+    const other = { ...mine, title: "Обувь", mine: false, groupKey: "обувь" };
+    const mixed = { id: "both", checkedAt: "02.09.2026, 10:00", isUnread: true,
+      counts: { moved: 0, added: 0, changed: 2, removed: 0, total: 2 }, mineCount: 1, othersCount: 1, items: [mine, other] };
+    // A group with the same name was added again after this check.
+    const hidden = { ...mixed, id: "others", mineCount: 0, items: [{ ...other, groupKey: "игрушки" }], counts: { ...mixed.counts, changed: 1, total: 1 } };
+    const loaded = { ...model, selectedGroups: ["игрушки"], hasSelectedGroups: true,
+      history: { unreadCount: 2, batches: [mixed, hidden] } };
+    const mounted = mountApp(root, send);
+    mounted.update(loaded);
+    root.querySelector<HTMLButtonElement>('[data-view="changes"]')!.click();
+    expect(send).toHaveBeenLastCalledWith({ type: "markHistorySeen", batchIds: ["both"] });
+    const copy = root.querySelectorAll<HTMLButtonElement>("[data-copy-batch]");
+    expect(Array.from(copy, item => item.textContent)).toEqual(["Копировать мои · 1", "Всю проверку · 2"]);
+    copy[0]!.click();
+    expect(send).toHaveBeenLastCalledWith({ type: "copyBatch", batchId: "both", mineOnly: true });
+    copy[1]!.click();
+    expect(send).toHaveBeenLastCalledWith({ type: "copyBatch", batchId: "both" });
+    root.querySelector<HTMLButtonElement>(".diff-toggle")!.click();
+    mounted.update({ ...loaded, history: { unreadCount: 1, batches: [{ ...mixed, isUnread: false }, hidden] } });
+    expect(root.querySelector(".diff-toggle")?.getAttribute("aria-expanded")).toBe("true");
+    root.querySelector<HTMLButtonElement>('[data-history-mode="all"]')!.click();
+    expect(send).toHaveBeenLastCalledWith({ type: "markHistorySeen", batchIds: ["others"] });
+    mounted.update({ ...loaded, updateNotice: { ...mixed, batchId: mixed.id } });
+    root.querySelector<HTMLButtonElement>('[data-history-mode="mine"]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-action="all-changes"]')!.click();
+    expect(root.querySelector('[data-history-mode="all"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(root.querySelectorAll('[data-batch-id="both"] .change-row')).toHaveLength(2);
   });
 
   it("defaults history to my groups and reveals others with the global switch", () => {
@@ -1582,11 +2193,13 @@ describe("renderApp", () => {
       },
     }, send);
 
+    Object.defineProperty(root.querySelector(".section-heading"), "offsetHeight", { value: 52 });
     root.querySelector<HTMLButtonElement>('[data-action="all-changes"]')?.click();
 
+    expect(root.querySelector<HTMLElement>('[data-batch-id="batch-1"]')?.style.getPropertyValue("--section-height")).toBe("52px");
     expect(root.querySelector('[data-batch-id="batch-1"]')?.classList.contains("is-highlighted")).toBe(true);
     expect(root.querySelector('[data-batch-id="batch-2"]')?.classList.contains("is-highlighted")).toBe(true);
-    expect(send).toHaveBeenCalledWith({ type: "markHistorySeen" });
+    expect(send).toHaveBeenCalledWith({ type: "markHistorySeen", batchIds: ["batch-1", "batch-2"] });
     expect(send).toHaveBeenCalledWith({ type: "openChanges", batchId: "batch-1" });
   });
 
@@ -1610,7 +2223,7 @@ describe("renderApp", () => {
     expect(send).toHaveBeenNthCalledWith(2, { type: "copySupportUrl" });
   });
 
-  it("offers optional support after ten launches and fourteen days without blocking startup", () => {
+  it("does not interrupt the tenth launch with a support request", () => {
     vi.useFakeTimers();
     try {
       localStorage.setItem(SUPPORT_PROMPT_STORAGE_KEY, JSON.stringify({
@@ -1627,98 +2240,10 @@ describe("renderApp", () => {
 
       vi.advanceTimersByTime(30_000);
 
-      const prompt = root.querySelector<HTMLElement>(".support-prompt");
-      expect(prompt?.textContent).toContain("Если календарь оказался полезен");
-      expect(prompt?.getAttribute("aria-modal")).toBeNull();
-      prompt?.querySelector<HTMLButtonElement>('[data-action="support-prompt-open"]')?.click();
-      expect(send).toHaveBeenCalledWith({ type: "openExternal", url: model.about.supportUrl });
       expect(root.querySelector(".support-prompt")).toBeNull();
-
-      const saved = JSON.parse(localStorage.getItem(SUPPORT_PROMPT_STORAGE_KEY) ?? "{}");
-      expect(saved).toEqual({
-        firstSeen: "2026-08-19",
-        launchCount: 10,
-        lastShown: "2026-09-02",
-        disabled: false,
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("never offers support again after the user disables the reminder", () => {
-    vi.useFakeTimers();
-    try {
-      localStorage.setItem(SUPPORT_PROMPT_STORAGE_KEY, JSON.stringify({
-        firstSeen: "2026-01-01",
-        launchCount: 9,
-        lastShown: null,
-        disabled: false,
-      }));
-      const firstRoot = document.createElement("div");
-      renderApp(firstRoot, model, vi.fn());
-      vi.advanceTimersByTime(30_000);
-      firstRoot.querySelector<HTMLButtonElement>('[data-action="support-prompt-disable"]')?.click();
-
-      const secondRoot = document.createElement("div");
-      renderApp(secondRoot, { ...model, today: "2027-09-02" }, vi.fn());
-      vi.advanceTimersByTime(30_000);
-
-      expect(secondRoot.querySelector(".support-prompt")).toBeNull();
-      expect(JSON.parse(localStorage.getItem(SUPPORT_PROMPT_STORAGE_KEY) ?? "{}").disabled).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("removes the support reminder when an application update starts", () => {
-    vi.useFakeTimers();
-    try {
-      localStorage.setItem(SUPPORT_PROMPT_STORAGE_KEY, JSON.stringify({
-        firstSeen: "2026-01-01",
-        launchCount: 9,
-        lastShown: null,
-        disabled: false,
-      }));
-      const root = document.createElement("div");
-      const mounted = mountApp(root, vi.fn());
-      mounted.update(model);
-      vi.advanceTimersByTime(30_000);
-      expect(root.querySelector(".support-prompt")).not.toBeNull();
-
-      mounted.update({
-        ...model,
-        appUpdate: { kind: "checking", message: "Проверяем обновление…", progress: null, version: null, canRestart: false },
-      });
-
-      expect(root.querySelector(".support-prompt")).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not prompt after the support page was opened manually", () => {
-    vi.useFakeTimers();
-    try {
-      localStorage.setItem(SUPPORT_PROMPT_STORAGE_KEY, JSON.stringify({
-        firstSeen: "2026-01-01",
-        launchCount: 9,
-        lastShown: null,
-        disabled: false,
-      }));
-      const root = document.createElement("div");
-      renderApp(root, model, vi.fn());
-
-      root.querySelector<HTMLButtonElement>('[data-action="help"]')?.click();
-      root.querySelector<HTMLButtonElement>('[data-action="support"]')?.click();
-      root.querySelector<HTMLButtonElement>(".support-dialog .dialog-button:last-child")?.click();
-      vi.advanceTimersByTime(30_000);
-
-      expect(root.querySelector(".support-prompt")).toBeNull();
-      expect(JSON.parse(localStorage.getItem(SUPPORT_PROMPT_STORAGE_KEY) ?? "{}").lastShown).toBe("2026-09-02");
-    } finally {
-      vi.useRealTimers();
-    }
+      expect(send).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem(SUPPORT_PROMPT_STORAGE_KEY)!).launchCount).toBe(9);
+    } finally { vi.useRealTimers(); }
   });
 
   it("shows the concise interface guide once after profile setup and remembers dismissal", () => {
@@ -1802,6 +2327,18 @@ describe("renderApp", () => {
 
     expect(root.querySelector(".about-dialog")).toBeNull();
     expect(document.activeElement).toBe(help);
+    root.remove();
+  });
+
+  it("returns to the same event action after a background refresh", () => {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const mounted = mountApp(root, vi.fn());
+    mounted.update(model);
+    root.querySelectorAll<HTMLButtonElement>(".card-details")[1]!.click();
+    mounted.update({ ...model, status: { kind: "checking", message: "Проверка" } });
+    root.querySelector<HTMLButtonElement>(".drawer-close")!.click();
+    expect(document.activeElement).toBe(root.querySelectorAll(".card-details")[1]);
     root.remove();
   });
 
@@ -1906,6 +2443,9 @@ describe("renderApp", () => {
 
     const dialog = root.querySelector<HTMLElement>(".about-dialog");
     expect(dialog?.querySelector(".app-update-status")?.textContent).toContain("Обновление готово к установке");
+    expect(root.querySelectorAll('[data-action="restart-update"]')).toHaveLength(1);
+    expect(root.querySelector<HTMLElement>(".app-update-prompt")?.hidden).toBe(true);
+    expect(dialog?.querySelector('[data-action="update-later"]')).not.toBeNull();
     dialog?.querySelector<HTMLButtonElement>('[data-action="restart-update"]')?.click();
     expect(send).toHaveBeenCalledWith({ type: "restartForUpdate" });
   });
@@ -1923,8 +2463,10 @@ describe("renderApp", () => {
     expect(prompt?.textContent).toContain("Обновление 0.2.0 загружено");
     expect(prompt?.textContent).toContain("Перезапустите приложение, чтобы установить его");
 
-    prompt?.querySelector<HTMLButtonElement>('[data-action="restart-update"]')?.click();
-    expect(send).toHaveBeenCalledWith({ type: "restartForUpdate" });
+    const restart = prompt!.querySelector<HTMLButtonElement>('[data-action="restart-update"]')!;
+    restart.click();
+    restart.click();
+    expect(send).toHaveBeenCalledExactlyOnceWith({ type: "restartForUpdate" });
   });
 
   it("keeps a postponed application update hidden for the current session", () => {
@@ -1935,8 +2477,10 @@ describe("renderApp", () => {
       appUpdate: { kind: "ready", message: "Обновление готово к установке", progress: 100, version: "0.2.0", canRestart: true } as const,
     };
     mounted.update(ready);
-
-    root.querySelector<HTMLButtonElement>('[data-action="update-later"]')?.click();
+    const later = root.querySelector<HTMLButtonElement>('[data-action="update-later"]')!;
+    mounted.update({ ...ready, status: { kind: "checking", message: "Проверка" } });
+    expect(root.querySelector('[data-action="update-later"]')).toBe(later);
+    later.click();
     expect(root.querySelector<HTMLElement>(".app-update-prompt")?.hidden).toBe(true);
 
     mounted.update(ready);

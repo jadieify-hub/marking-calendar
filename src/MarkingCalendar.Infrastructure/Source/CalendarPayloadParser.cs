@@ -33,6 +33,8 @@ public sealed class CalendarPayloadParser(IEventNormalizer normalizer, IAppLogge
         var skippedWithoutDates = 0;
         foreach (var item in payload.Data.Items)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (item is null) throw new CalendarSourceException(CalendarSourceError.InvalidPayload, "Источник вернул пустое событие.");
             if (string.IsNullOrWhiteSpace(item.DateStart) && string.IsNullOrWhiteSpace(item.DateEnd))
             {
                 skippedWithoutDates++;

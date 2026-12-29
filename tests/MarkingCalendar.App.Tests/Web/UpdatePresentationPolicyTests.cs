@@ -16,7 +16,6 @@ public sealed class UpdatePresentationPolicyTests
 
         Assert.Same(batch, result.Notice);
         Assert.Null(result.Toast);
-        Assert.False(result.MarkSeen);
     }
 
     [Fact]
@@ -28,18 +27,16 @@ public sealed class UpdatePresentationPolicyTests
 
         Assert.Same(batch, result.Notice);
         Assert.Null(result.Toast);
-        Assert.False(result.MarkSeen);
     }
 
     [Fact]
-    public void Evaluate_UsesActionableToastAndMarksBatchSeenForOtherGroupsOnly()
+    public void Evaluate_UsesActionableToastForOtherGroupsOnly()
     {
         var batch = Batch(Event("Обувь"));
 
         var result = Policy().Evaluate(batch, AppState.Initial.WithGroups(["Игрушки"]));
 
         Assert.Null(result.Notice);
-        Assert.True(result.MarkSeen);
         Assert.Equal(
             new ToastViewModel("success", "Обновлено: 1 изменение по другим группам", "openChanges", batch.Id),
             result.Toast);
@@ -57,7 +54,6 @@ public sealed class UpdatePresentationPolicyTests
 
         Assert.Same(batch, result.Notice);
         Assert.Null(result.Toast);
-        Assert.False(result.MarkSeen);
     }
 
     private static UpdatePresentationPolicy Policy() =>

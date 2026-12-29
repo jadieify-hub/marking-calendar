@@ -6,6 +6,7 @@ namespace MarkingCalendar.Core.Groups;
 public static class GroupMapStatuses
 {
     public const string Completed = "completed";
+    public static bool IsCompletedName(string name) => GroupKey.Normalize(name).EndsWith("(завершен)", StringComparison.Ordinal);
 }
 
 public sealed record GroupSector(string Id, string Label);
@@ -18,7 +19,8 @@ public sealed record GroupMapEntry(
     bool? GoodsPath = null,
     string? GoodsUrl = null)
 {
-    public bool IsCompleted => Status == GroupMapStatuses.Completed;
+    public bool IsCompleted => Status == GroupMapStatuses.Completed
+        || GroupMapStatuses.IsCompletedName(Name);
 }
 
 public sealed record GroupMap(

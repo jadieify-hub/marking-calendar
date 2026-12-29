@@ -23,6 +23,20 @@ public static class Program
             return 1;
         }
 
+        if (command is PrepareBundledCommand prepare)
+        {
+            try
+            {
+                await PrepareBundledAsync(prepare).ConfigureAwait(false);
+                return 0;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CalendarSourceException)
+            {
+                await Console.Error.WriteLineAsync($"Ошибка подготовки снимка: {error.Message} {error.InnerException?.Message}").ConfigureAwait(false);
+                return 1;
+            }
+        }
+
         if (command is RenderTelegramCommand telegram)
         {
             try
@@ -63,7 +77,7 @@ public static class Program
             var assembly = typeof(Program).Assembly;
             IAppLogger? logger = check.DryRun
                 ? null
-                : new FileAppLogger(new AppPaths(check.DataDirectory, AppStorageLayout.Flat), TimeProvider.System);
+                : new RunnerLogger(new AppPaths(check.DataDirectory, AppStorageLayout.Flat));
             await using var source = OpenResource(assembly, "MarkingCalendar.Resources.bundled-source.json");
             await using var metadata = OpenResource(assembly, "MarkingCalendar.Resources.bundled-metadata.json");
             var bundled = await new BundledSnapshotLoader(new EventNormalizer(), logger)
@@ -89,6 +103,39 @@ public static class Program
             await Console.Error.WriteLineAsync($"Ошибка встроенного снимка: {error.Message}").ConfigureAwait(false);
             return (int)HistoryRunnerExitCode.WriteError;
         }
+    }
+
+    private static async Task PrepareBundledAsync(PrepareBundledCommand command)
+    {
+        var normalizer = new EventNormalizer();
+        var directory = command.DataDirectory;
+        await using var source = File.OpenRead(Path.Combine(directory, "source.json"));
+        var events = await new CalendarPayloadParser(normalizer).ParseAsync(source, CancellationToken.None).ConfigureAwait(false);
+        var snapshot = CalendarSnapshot.Create(command.RetrievedAt, command.SourceUrl, events);
+        var metadata = new { snapshot.RetrievedAt, snapshot.SourceUrl, ItemCount = events.Count, SnapshotId = snapshot.Id };
+        var metadataPath = Path.Combine(directory, "metadata.json");
+        await new AtomicFileWriter().WriteJsonAsync(metadataPath, metadata, CancellationToken.None).ConfigureAwait(false);
+
+        source.Position = 0;
+        await using var metadataStream = File.OpenRead(metadataPath);
+        await new BundledSnapshotLoader(normalizer).LoadAsync(source, metadataStream, CancellationToken.None).ConfigureAwait(false);
+        await using var groups = File.OpenRead(Path.Combine(directory, "groups.json"));
+        await BundledSnapshotLoader.LoadGroupsAsync(groups, CancellationToken.None).ConfigureAwait(false);
+        var historyPath = Path.Combine(directory, "history.json");
+        if (File.Exists(historyPath))
+        {
+            await using var history = File.OpenRead(historyPath);
+            await BundledSnapshotLoader.LoadHistoryAsync(history, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    private sealed class RunnerLogger(AppPaths paths) : IAppLogger
+    {
+        public void Log(AppLogLevel level, string source, string message, Exception? exception = null) =>
+            Console.Error.WriteLine($"[{level}] {source}: {message}{exception?.Message}");
+
+        public Task SaveRejectedJsonAsync(string source, string json, CancellationToken cancellationToken) =>
+            new FileAppLogger(paths, TimeProvider.System).SaveRejectedJsonAsync(source, json, cancellationToken);
     }
 
     private static Stream OpenResource(Assembly assembly, string name) =>

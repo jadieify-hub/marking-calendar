@@ -375,6 +375,17 @@ def digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def list_hash(group):
+    # Both the parsed content and an older schema-2 publication can be compared this way.
+    return digest({
+        "sourceHeading": group["sourceHeading"],
+        "conditions": group["conditions"],
+        "examples": group["examples"],
+        "rows": [{key: value for key, value in row.items() if key != "meanings"} for row in group["rows"]],
+        "scope": {key: value for key, value in group["scope"].items() if key != "sourceUrl"},
+    })
+
+
 def parse_scope_faq(group_id, html):
     blocks = [n for n in matching(Page(html).root, "qa-block")
               if first_text(n, "qa-block__question") == SCOPE_QUESTIONS[group_id]]
@@ -457,13 +468,11 @@ def check(data_dir, dry_run=False):
             if group_id in SCOPE_QUESTIONS:
                 faq_url = f"https://{CHZ_HOST}/business/projects/{group_id}/faq/"
                 content["scope"] = parse_scope_faq(group_id, fetch_page(faq_url))
-            source_content = {**content, "rows": [{k: v for k, v in row.items() if k != "meanings"} for row in content["rows"]]}
             revision = digest({"name": meta["name"], "sourceUrl": url, **content})
             old = before.get(group_id)
             is_changed = old is None or old["revision"] != revision
-            source_hash = digest(source_content)
-            # Renames and new goodsUrl change the revision, but "Перечень изменён" tracks the list itself.
-            content_changed = old is None or old.get("sourceHash") != source_hash
+            source_hash = list_hash(content)
+            content_changed = old is None or list_hash(old) != source_hash
             group = {"id": group_id, "name": meta["name"], "sourceUrl": url,
                      "sourceHash": source_hash, "revision": revision,
                      "changedAt": now if content_changed else old["changedAt"], "checkedAt": now, **content}

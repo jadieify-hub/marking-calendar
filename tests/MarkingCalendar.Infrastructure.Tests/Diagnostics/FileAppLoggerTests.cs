@@ -50,6 +50,21 @@ public sealed class FileAppLoggerTests
     }
 
     [Fact]
+    public async Task SaveRejectedJsonAsync_LimitsLogsWithoutSuccessfulCalendarUpdates()
+    {
+        using var temp = new TemporaryDirectory();
+        var paths = new AppPaths(temp.Path);
+        var logger = new FileAppLogger(paths, new FixedTimeProvider());
+        logger.Log(AppLogLevel.Warning, "test", "Отклонено");
+        for (var index = 1; index <= 35; index++)
+            await logger.SaveRejectedJsonAsync("source", $"{{\"index\":{index}}}", CancellationToken.None);
+
+        var files = Directory.GetFiles(paths.LogDirectory);
+        Assert.Equal(30, files.Length);
+        Assert.Contains(files, path => File.ReadAllText(path) == """{"index":35}""");
+    }
+
+    [Fact]
     public async Task SaveRejectedJsonAsync_UsesSafeTimestampedNameAndPreservesPayload()
     {
         using var temp = new TemporaryDirectory();

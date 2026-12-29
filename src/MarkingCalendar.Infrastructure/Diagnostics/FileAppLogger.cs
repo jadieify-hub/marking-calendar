@@ -10,6 +10,7 @@ public sealed class FileAppLogger(AppPaths paths, TimeProvider timeProvider) : I
     private readonly AppPaths _paths = paths ?? throw new ArgumentNullException(nameof(paths));
     private readonly TimeProvider _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     private readonly object _gate = new();
+    private readonly RetentionPolicy _retention = new();
 
     public void Log(AppLogLevel level, string source, string message, Exception? exception = null)
     {
@@ -21,9 +22,11 @@ public sealed class FileAppLogger(AppPaths paths, TimeProvider timeProvider) : I
                 var timestamp = _timeProvider.GetUtcNow();
                 var path = Path.Combine(_paths.LogDirectory, $"app-{timestamp:yyyy-MM-dd}.log");
                 var line = FormatLine(timestamp, level, source, message, exception);
-                using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-                using var writer = new StreamWriter(stream, Utf8WithoutBom);
-                writer.WriteLine(line);
+                var created = !File.Exists(path);
+                using (var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                using (var writer = new StreamWriter(stream, Utf8WithoutBom))
+                    writer.WriteLine(line);
+                if (created) _retention.EnforceLogs(_paths, path);
             }
         }
         catch (Exception)
@@ -48,6 +51,7 @@ public sealed class FileAppLogger(AppPaths paths, TimeProvider timeProvider) : I
                 var stem = $"rejected-{SafeFilePart(source)}-{timestamp:yyyyMMdd-HHmmssfff}";
                 var path = AvailablePath(stem);
                 File.WriteAllText(path, json ?? string.Empty, Utf8WithoutBom);
+                _retention.EnforceLogs(_paths, path);
             }
         }
         catch (Exception)

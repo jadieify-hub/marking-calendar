@@ -9,10 +9,12 @@ public sealed class RetentionPolicy(int maxArchives = 20, int maxLogs = 30)
     {
         ArgumentNullException.ThrowIfNull(paths);
         Trim(paths.ArchiveDirectory, _maxArchives);
-        Trim(paths.LogDirectory, _maxLogs);
+        EnforceLogs(paths);
     }
 
-    private static void Trim(string directory, int keep)
+    internal void EnforceLogs(AppPaths paths, string? newest = null) => Trim(paths.LogDirectory, _maxLogs, newest);
+
+    private static void Trim(string directory, int keep, string? newest = null)
     {
         if (!Directory.Exists(directory))
         {
@@ -21,7 +23,8 @@ public sealed class RetentionPolicy(int maxArchives = 20, int maxLogs = 30)
 
         var staleFiles = new DirectoryInfo(directory)
             .EnumerateFiles()
-            .OrderByDescending(file => file.LastWriteTimeUtc)
+            .OrderByDescending(file => file.FullName == newest)
+            .ThenByDescending(file => file.LastWriteTimeUtc)
             .ThenByDescending(file => file.Name, StringComparer.Ordinal)
             .Skip(keep)
             .ToArray();

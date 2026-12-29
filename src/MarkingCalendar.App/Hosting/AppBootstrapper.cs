@@ -54,16 +54,18 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
     private ProductCatalogViewModel? _products;
     private bool _hasDownloadedProducts;
     private DateTimeOffset? _productsCheckedAt;
-    private AppState _state = AppState.Initial;
+    private volatile AppState _state = AppState.Initial;
+    private readonly SemaphoreSlim _stateGate = new(1, 1);
     private AppStatusViewModel _status = new("ready", "Сохранённые данные");
     private ChangeBatch? _notice;
     private IReadOnlyList<string> _noticeRelatedBatchIds = [];
     private ToastViewModel? _toast;
-    private AppStatusViewModel? _fallbackStatus;
+    private volatile bool _checkingProducts;
     private readonly HashSet<string> _notifiedBatchIds = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _refreshLifetime = new();
     private DispatcherTimer? _refreshTimer;
     private Task _refreshTask = Task.CompletedTask;
+    private Task _appUpdateTask = Task.CompletedTask;
     private volatile bool _disposed;
 
     public async Task InitializeAsync(CancellationToken cancellationToken)
@@ -105,15 +107,15 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             _ => Task.FromResult(_bundledSnapshot ?? throw new InvalidOperationException("Встроенный снимок не загружен."))).ResolveAsync(cancellationToken);
         _snapshot = recovery.Snapshot;
         LogGroupMapConflicts();
-        _fallbackStatus = recovery.Origin switch
+        _status = _status with
         {
-            SnapshotOrigin.Archive => new AppStatusViewModel(
-                "ready",
-                $"Открыта резервная копия от {FormatTime(recovery.Snapshot.RetrievedAt)}"),
-            SnapshotOrigin.Bundled => new AppStatusViewModel("ready", "Открыта встроенная версия"),
-            _ => null
+            Source = recovery.Origin switch
+            {
+                SnapshotOrigin.Archive => "Резервная копия",
+                SnapshotOrigin.Bundled => "Встроенная версия",
+                _ => "Сохранённая копия"
+            }
         };
-        if (_fallbackStatus is not null) _status = _fallbackStatus;
 
         _state = await _stateStore.LoadAsync(cancellationToken);
         _window.ApplyTitleBarTheme(_state.Theme);
@@ -125,8 +127,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             {
                 _history = bundledHistory;
                 await _store.SaveHistoryAsync(_history, cancellationToken);
-                _state = _state.WithSeen(_history.Batches.Select(batch => batch.Id));
-                await _stateStore.SaveAsync(_state, cancellationToken);
+                await UpdateStateAsync(state => state.WithSeen(_history.Batches.Select(batch => batch.Id)), cancellationToken);
             }
         }
         await ApplyGroupRenamesAsync(cancellationToken);
@@ -175,7 +176,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
                 SaveProfileAsync,
                 SkipProfileAsync,
                 SetChangeNotifications: SetChangeNotificationsAsync,
-                SelectionChanged: revision => _selectionRevision = revision),
+                SelectionChanged: revision => _requestedSelectionRevision = revision),
             CompareWithAsync,
             CopyBatchAsync,
             CopyNoticeAsync,
@@ -199,7 +200,6 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         if (_appUpdateService is not null)
         {
             _appUpdateService.StateChanged -= AppUpdateService_StateChanged;
-            _appUpdateService.Dispose();
         }
         _changeNotificationService?.Dispose();
         _ = DisposeRefreshResourcesAsync();
@@ -208,7 +208,10 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
     private async Task DisposeRefreshResourcesAsync()
     {
         // Do not dispose the stores' semaphores while a cancelled check is still releasing them.
-        await _refreshTask.ConfigureAwait(false);
+        await Task.WhenAll(_refreshTask, _appUpdateTask).ConfigureAwait(false);
+        _appUpdateService?.Dispose();
+        await FlushStateAsync().ConfigureAwait(false);
+        _stateGate.Dispose();
         _updateService?.Dispose();
         _store?.Dispose();
         _httpClient.Dispose();
@@ -230,13 +233,28 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
                 _refreshTimer.Tick += RefreshTimer_Tick;
                 _refreshTimer.Start();
             }
+            if (_appUpdateService is not null && _appUpdateTask.IsCompleted)
+                _appUpdateTask = CheckAppUpdateSafelyAsync(_appUpdateService, cancellationToken);
             return Task.CompletedTask;
         }).ConfigureAwait(false);
-        if (!_disposed && _appUpdateService is not null)
-        {
-            _ = _appUpdateService.CheckAndDownloadAsync(cancellationToken);
-        }
         await RefreshAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task CheckAppUpdateSafelyAsync(AppUpdateService service, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _refreshLifetime.Token);
+        try
+        {
+            await service.CheckAndDownloadAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (linked.IsCancellationRequested)
+        {
+            // Закрытие окна отменяет проверку и загрузку.
+        }
+        catch (Exception error)
+        {
+            _logger.Log(AppLogLevel.Error, "app-update", "Проверка версии прервана.", error);
+        }
     }
 
     private async void RefreshTimer_Tick(object? sender, EventArgs e) =>
@@ -256,6 +274,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _refreshLifetime.Token);
         try
         {
+            _status = _status with { Kind = "checking", Message = "Проверяем календарь…", CheckedAt = null };
             var productsTask = RefreshProductsSafelyAsync(forceProducts, linked.Token);
             try
             {
@@ -275,8 +294,8 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             _logger.Log(AppLogLevel.Error, "calendar-refresh", "Не удалось завершить проверку календаря.", error);
             _status = new AppStatusViewModel(
                 "error",
-                "Не удалось завершить проверку. Открыта сохранённая версия",
-                FormatTime(DateTimeOffset.Now));
+                "Не удалось завершить проверку",
+                FormatTime(DateTimeOffset.Now), _status.Source);
             try
             {
                 await SendStateAsync().ConfigureAwait(false);
@@ -291,7 +310,6 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
     private async Task RefreshCoreAsync(CancellationToken cancellationToken)
     {
         if (_updateService is null || _store is null) return;
-        _status = new AppStatusViewModel("checking", "Проверяем обновления…", _status.CheckedAt);
         await SendStateAsync().ConfigureAwait(false);
         await SyncPublicHistoryAsync(cancellationToken).ConfigureAwait(false);
         var previousRetrievedAt = _snapshot?.RetrievedAt;
@@ -315,11 +333,11 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
                 {
                     _notifiedBatchIds.Add(result.Batch.Id);
                     var batchId = result.Batch.Id;
-                    var changeCount = result.Batch.Changes.Total + result.Batch.Changes.GroupTotal;
+                    var changeCount = result.Batch.Changes.TotalIncludingGroups;
                     _changeNotificationService?.Show(changeCount, () => OpenChangeNotification(batchId));
                 }
             }, DispatcherPriority.Normal, cancellationToken).Task.ConfigureAwait(false);
-            var presentation = _updatePresentationPolicy.Evaluate(result.Batch, _state);
+            var presentation = _updatePresentationPolicy.Evaluate(result.Batch, CalendarState);
             _notice = presentation.Notice;
             _toast = presentation.Toast ?? _toast;
             _noticeRelatedBatchIds = previousRetrievedAt is null
@@ -329,38 +347,32 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
                     .Select(batch => batch.Id)
                     .DefaultIfEmpty(result.Batch.Id)
                     .ToArray();
-            if (presentation.MarkSeen && _stateStore is not null)
+        }
+        var (kind, message) = result.Status switch
+        {
+            CalendarUpdateStatus.NoChanges => ("ready", "Без изменений"),
+            CalendarUpdateStatus.Updated => ("updated", "Календарь обновлён"),
+            CalendarUpdateStatus.Rejected => ("error", result.UserMessage),
+            _ => ("error", result.DiagnosticError switch
             {
-                _state = _state.WithSeen([result.Batch.Id]);
-                await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        _status = (result.Status switch
-        {
-            CalendarUpdateStatus.NoChanges => new AppStatusViewModel("ready", "Данные актуальны"),
-            CalendarUpdateStatus.Updated => new AppStatusViewModel("updated", "Календарь обновлён"),
-            CalendarUpdateStatus.Rejected => _fallbackStatus is null
-                ? new AppStatusViewModel("error", "Обновление отклонено")
-                : _fallbackStatus with { Kind = "error" },
-            CalendarUpdateStatus.Failed => _fallbackStatus is null
-                ? new AppStatusViewModel("error", "Не удалось обновить")
-                : _fallbackStatus with { Kind = "error" },
-            _ => new AppStatusViewModel("ready", result.UserMessage)
-        }) with
-        {
-            CheckedAt = FormatTime(DateTimeOffset.Now)
+                CalendarSourceException { Code: CalendarSourceError.InvalidPayload } => "Не удалось прочитать ответ ЧЗ",
+                CalendarSourceException or HttpRequestException => "Источник недоступен",
+                IOException or UnauthorizedAccessException => "Ошибка работы с файлами",
+                _ => "Не удалось обновить календарь"
+            })
         };
-        if (result.Status is CalendarUpdateStatus.NoChanges or CalendarUpdateStatus.Updated)
-        {
-            _fallbackStatus = null;
-        }
+        var source = result.Status is CalendarUpdateStatus.Updated or CalendarUpdateStatus.NoChanges
+            ? "Честный ЗНАК" : _status.Source == "Честный ЗНАК" ? "Сохранённая копия" : _status.Source;
+        _status = new AppStatusViewModel(kind, message, FormatTime(DateTimeOffset.Now), source);
         await SendStateAsync().ConfigureAwait(false);
         _toast = null;
     }
 
-    private async Task OpenChangesAsync(string batchId)
+    private Task OpenChangesAsync(string batchId)
     {
-        await DismissNoticeAsync(batchId, CancellationToken.None).ConfigureAwait(false);
+        // The view reports the batches actually displayed, including replacements from public history.
+        if (_notice?.Id == batchId) _notice = null;
+        return Task.CompletedTask;
     }
 
     private void OpenChangeNotification(string batchId)
@@ -377,12 +389,13 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         });
     }
 
-    private async Task DismissNoticeAsync(string batchId, CancellationToken cancellationToken)
+    private Task DismissNoticeAsync(string batchId, CancellationToken cancellationToken)
     {
-        if (_stateStore is null || string.IsNullOrWhiteSpace(batchId)) return;
-        _state = _state.WithSeen([batchId]);
+        if (_notice is not { } notice || notice.Id != batchId) return Task.CompletedTask;
         _notice = null;
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        return notice.Changes.TotalIncludingGroups <= AppViewModelFactory.NoticeLimit
+            ? MarkHistorySeenAsync([batchId], cancellationToken)
+            : Task.CompletedTask;
     }
 
     private Task SendStateAsync() => _window.Dispatcher.InvokeAsync(() =>
@@ -391,7 +404,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         var model = _viewModelFactory.Create(
             _snapshot,
             _history,
-            _status,
+            _status with { ProductsChecking = _checkingProducts },
             _notice,
             _state,
             _appUpdateService?.State,
@@ -412,88 +425,133 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         _toast = null;
     }
 
-    private async Task MarkHistorySeenAsync(CancellationToken cancellationToken)
+    private async Task UpdateStateAsync(Func<AppState, AppState> change, CancellationToken cancellationToken, int? revision = null)
     {
-        if (_stateStore is null) return;
-        _state = _state.WithSeen(_history.Batches.Select(batch => batch.Id));
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        if (_stateStore is null || _disposed) return;
+        await _stateGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var next = change(_state);
+            if (!ReferenceEquals(next, _state))
+            {
+                await _stateStore.SaveAsync(next, cancellationToken).ConfigureAwait(false);
+                _state = next;
+            }
+            if (revision.HasValue) _selectionRevision = revision.Value;
+        }
+        finally
+        {
+            _stateGate.Release();
+        }
+    }
+
+    public async Task FlushStateAsync()
+    {
+        await _stateGate.WaitAsync().ConfigureAwait(false);
+        _stateGate.Release();
+    }
+
+    private async Task MarkHistorySeenAsync(IReadOnlyList<string> batchIds, CancellationToken cancellationToken)
+    {
+        var known = _history.Batches.Select(batch => batch.Id).Intersect(batchIds, StringComparer.Ordinal).ToArray();
+        if (known.Length == 0) return;
+        await UpdateStateAsync(state => state.WithSeen(known), cancellationToken).ConfigureAwait(false);
         await SendStateAsync().ConfigureAwait(false);
     }
 
-    private int _selectionRevision;
+    private int _requestedSelectionRevision;
+    private volatile int _selectionRevision;
+
+    private GroupSelection? Selection => _groupMap is null || _snapshot is null ? null : new GroupSelection(_groupMap, _snapshot.Events);
+    private AppState CalendarState => Selection?.ForCalendar(_state) ?? _state;
 
     private async Task SetGroupsAsync(IReadOnlyList<string> groups, CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        _state = _groupMap is null
-            ? _state.WithGroups(groups)
-            : _state.WithGroupPreferences(
-                groups,
-                GroupSelectionCalculator.CaptureOverrides(_groupMap, _state.SelectedSectors, groups, _state.ManualGroups));
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        var before = _state;
+        await UpdateStateAsync(current =>
+        {
+            var selection = Selection;
+            var state = selection?.ForCalendar(current) ?? current;
+            var visible = (_snapshot?.Events ?? []).Select(item => GroupKey.Normalize(item.Group)).ToHashSet(StringComparer.Ordinal);
+            var requested = ApplyQueuedRenames(before.WithGroups(groups), current);
+            var desired = requested.SelectedGroups.Concat(state.SelectedGroups.Where(key => !visible.Contains(key))).ToArray();
+            return selection is null
+                ? state.WithGroups(desired)
+                : selection.ForProfile(state.WithGroupPreferences(desired,
+                    GroupSelectionCalculator.CaptureOverrides(selection.Map, state.SelectedSectors, desired, state.ManualGroups)));
+        }, cancellationToken, _requestedSelectionRevision).ConfigureAwait(false);
+        await SendStateAsync().ConfigureAwait(false);
+    }
+
+    private AppState ApplyQueuedRenames(AppState request, AppState current)
+    {
+        if (request.ProcessedGroupRenameBatchIds.Count == current.ProcessedGroupRenameBatchIds.Count) return request;
+        return GroupSubscriptionUpdater.Apply(request, _history.Batches).State;
     }
 
     private async Task SaveProfileAsync(WebProfileSelection profile, CancellationToken cancellationToken)
     {
-        if (_stateStore is null || _groupMap is null) return;
-        var knownSectors = _groupMap.Sectors.Select(sector => sector.Id).ToHashSet(StringComparer.Ordinal);
-        var sectors = profile.Sectors.Where(knownSectors.Contains).ToArray();
-        var manual = profile.ManualGroups ?? GroupSelectionCalculator.CaptureOverrides(_groupMap, sectors, profile.Groups, _state.ManualGroups);
-        var selected = GroupSelectionCalculator.Calculate(_groupMap, sectors, manual);
-        _state = _state.WithProfile(profile.Roles, sectors, manual, selected);
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        var before = _state;
+        await UpdateStateAsync(current =>
+        {
+            var selection = Selection ?? throw new InvalidOperationException("Не загружена карта товарных групп.");
+            var map = selection.Map;
+            var knownSectors = map.Sectors.Select(sector => sector.Id).ToHashSet(StringComparer.Ordinal);
+            var sectors = profile.Sectors.Where(knownSectors.Contains).ToArray();
+            var state = selection.ForCalendar(current);
+            var requested = ApplyQueuedRenames(before.WithGroupPreferences(profile.Groups, profile.ManualGroups ?? before.ManualGroups), current);
+            var manual = profile.ManualGroups is null
+                ? GroupSelectionCalculator.CaptureOverrides(map, sectors, requested.SelectedGroups, state.ManualGroups)
+                : selection.ForCalendar(requested).ManualGroups;
+            var selected = GroupSelectionCalculator.Calculate(map, sectors, manual);
+            var known = map.Groups.Select(group => GroupKey.Normalize(group.Name)).ToHashSet(StringComparer.Ordinal);
+            var absent = state.SelectedGroups.Where(key => !known.Contains(key) && !manual.ContainsKey(key));
+            return selection.ForProfile(state.WithProfile(profile.Roles, sectors, manual, selected.Concat(absent)));
+        }, cancellationToken, _requestedSelectionRevision).ConfigureAwait(false);
         await SendStateAsync().ConfigureAwait(false);
     }
 
     private async Task SkipProfileAsync(CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        _state = _state.CompleteOnboarding();
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        await UpdateStateAsync(state => state.CompleteOnboarding(), cancellationToken).ConfigureAwait(false);
         await SendStateAsync().ConfigureAwait(false);
     }
 
     private async Task SetThemeAsync(string theme, CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        _state = _state.WithTheme(theme);
-        _window.ApplyTitleBarTheme(theme);
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        await UpdateStateAsync(state => state.WithTheme(theme), cancellationToken).ConfigureAwait(false);
+        _window.ApplyTitleBarTheme(_state.Theme);
+        await SendStateAsync().ConfigureAwait(false);
     }
 
     private async Task SetPublicHistoryAsync(bool enabled, CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        _state = _state.WithPublicHistory(enabled);
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        await UpdateStateAsync(state => state.WithPublicHistory(enabled), cancellationToken).ConfigureAwait(false);
         await SendStateAsync().ConfigureAwait(false);
     }
 
     private async Task SetChangeNotificationsAsync(bool enabled, CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        _state = _state.WithChangeNotifications(enabled);
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        await UpdateStateAsync(state => state.WithChangeNotifications(enabled), cancellationToken).ConfigureAwait(false);
         await SendStateAsync().ConfigureAwait(false);
     }
 
     private async Task HideGroupSuggestionAsync(string key, CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        _state = _state.WithHiddenGroupSuggestions((_state.HiddenGroupSuggestions ?? []).Append(key));
-        await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+        await UpdateStateAsync(state => state.WithHiddenGroupSuggestions((state.HiddenGroupSuggestions ?? []).Append(key)),
+            cancellationToken).ConfigureAwait(false);
         await SendStateAsync().ConfigureAwait(false);
     }
 
     private async Task ApplyGroupRenamesAsync(CancellationToken cancellationToken)
     {
-        if (_stateStore is null) return;
-        var update = GroupSubscriptionUpdater.Apply(_state, _history.Batches);
-        if (!update.StateChanged) return;
-        var updatedState = update.State.WithSeen(update.AppliedRenames.Select(item => item.BatchId));
-        await _stateStore.SaveAsync(updatedState, cancellationToken).ConfigureAwait(false);
-        _state = updatedState;
-        if (update.AppliedRenames.Count == 0) return;
+        GroupSubscriptionUpdateResult? update = null;
+        await UpdateStateAsync(state =>
+        {
+            update = GroupSubscriptionUpdater.Apply(state, _history.Batches);
+            return update.StateChanged ? update.State : state;
+        }, cancellationToken).ConfigureAwait(false);
+        if (update is null || update.AppliedRenames.Count == 0) return;
         foreach (var applied in update.AppliedRenames)
         {
             var rename = applied.Rename;
@@ -517,7 +575,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         try
         {
             var result = await _publicHistoryClient.FetchAsync(cancellationToken).ConfigureAwait(false);
-            if (_groupMapStore is not null)
+            if (_groupMapStore is not null && ReferenceEquals(NewerGroupMap(_groupMap, result.Groups), result.Groups))
             {
                 await _groupMapStore.SaveAsync(result.Groups, cancellationToken).ConfigureAwait(false);
                 _groupMap = result.Groups;
@@ -529,8 +587,8 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             await _store.SaveHistoryAsync(_history, cancellationToken).ConfigureAwait(false);
             await ApplyGroupRenamesAsync(cancellationToken).ConfigureAwait(false);
             var syncedAt = TimeProvider.System.GetUtcNow();
-            _state = PublicHistorySyncPolicy.Apply(_state, _publicHistory, _snapshot.RetrievedAt, syncedAt);
-            await _stateStore.SaveAsync(_state, cancellationToken).ConfigureAwait(false);
+            await UpdateStateAsync(state => PublicHistorySyncPolicy.Apply(state, _publicHistory, _snapshot.RetrievedAt, syncedAt),
+                cancellationToken).ConfigureAwait(false);
             await SendStateAsync().ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -547,30 +605,40 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
     {
         if (_productCatalogClient is null || _productCatalogStore is null || !_state.PublicHistoryEnabled) return;
         if (!force && _productsCheckedAt is { } checkedAt && TimeProvider.System.GetUtcNow() - checkedAt < TimeSpan.FromDays(1)) return;
+        _checkingProducts = true;
         try
         {
             var catalog = await _productCatalogClient.FetchAsync(cancellationToken).ConfigureAwait(false);
-            _productsCheckedAt = TimeProvider.System.GetUtcNow();
-            if (catalog is null) return;
+            if (catalog is null)
+            {
+                if (_productCatalog is not null)
+                    _products = new ProductCatalogViewModel(_productCatalog, "error", $"Перечни не опубликованы. {ProductSource}");
+                return;
+            }
             var changed = _hasDownloadedProducts && _productCatalog?.Revision != catalog.Revision;
             await _productCatalogStore.SaveAsync(catalog, cancellationToken).ConfigureAwait(false);
+            _productsCheckedAt = TimeProvider.System.GetUtcNow();
             _productCatalog = catalog;
             _hasDownloadedProducts = true;
             _products = new ProductCatalogViewModel(catalog, "ready",
-                changed ? "Обновлён перечень: доступна новая версия" : "Получена опубликованная версия справочника");
-            await SendStateAsync().ConfigureAwait(false);
+                changed ? "Перечни обновлены" : "Получена опубликованная версия справочника");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception error) when (error is ProductCatalogException or IOException or UnauthorizedAccessException)
         {
             _logger.Log(AppLogLevel.Warning, "products", "Не удалось обновить товарный справочник.", error);
             if (_productCatalog is not null)
-            {
-                _products = new ProductCatalogViewModel(_productCatalog, "error", "Не удалось проверить обновление. Показана сохранённая версия");
+                _products = new ProductCatalogViewModel(_productCatalog, "error", $"Не удалось обновить перечни. {ProductSource}");
+        }
+        finally
+        {
+            _checkingProducts = false;
+            if (!cancellationToken.IsCancellationRequested)
                 await SendStateAsync().ConfigureAwait(false);
-            }
         }
     }
+
+    private string ProductSource => _hasDownloadedProducts ? "Показана сохранённая версия" : "Показана встроенная версия";
 
     private async Task<bool> CompareWithAsync(string id, CancellationToken cancellationToken)
     {
@@ -579,7 +647,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             ? _bundledSnapshot
             : await _store.LoadArchiveAsync(id, cancellationToken).ConfigureAwait(false);
         if (baseline is null) return false;
-        var selectedGroups = new HashSet<string>(_state.SelectedGroups, StringComparer.OrdinalIgnoreCase);
+        var selectedGroups = new HashSet<string>(CalendarState.SelectedGroups, StringComparer.OrdinalIgnoreCase);
         var changes = _diffEngine.Compare(baseline.Events, _snapshot.Events);
         var summary = _summaryFactory.Create(
             changes,
@@ -592,56 +660,50 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
         return true;
     }
 
-    private Task<bool> CopyBatchAsync(string batchId, CancellationToken cancellationToken) =>
-        CopyStoredBatchAsync(batchId, cancellationToken);
+    private Task<bool> CopyBatchAsync(string batchId, bool mineOnly, CancellationToken cancellationToken) =>
+        CopySummaryAsync(_history.Batches.FirstOrDefault(item => item.Id == batchId), cancellationToken, mineOnly);
 
     private Task<bool> CopyNoticeAsync(string batchId, CancellationToken cancellationToken) =>
-        CopyStoredBatchAsync(batchId, cancellationToken);
+        _notice is { } notice && notice.Id == batchId
+            ? CopySummaryAsync(notice, cancellationToken)
+            : CopyBatchAsync(batchId, false, cancellationToken);
 
-    private async Task<bool> CopyStoredBatchAsync(string batchId, CancellationToken cancellationToken)
+    private Task<bool> CopySummaryAsync(ChangeBatch? batch, CancellationToken cancellationToken, bool mineOnly = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_summaryFactory is null || _clipboardService is null) return false;
-        var batch = _history.Batches.FirstOrDefault(item => item.Id.Equals(batchId, StringComparison.Ordinal));
-        if (batch is null) return false;
-        var selectedGroups = new HashSet<string>(_state.SelectedGroups, StringComparer.OrdinalIgnoreCase);
-        var summary = _summaryFactory.Create(
-            batch.Changes,
-            int.MaxValue,
-            DateOnly.FromDateTime(TimeProvider.System.GetLocalNow().DateTime),
-            selectedGroups,
-            UserRoleCategories.For(_state.Roles));
-        _clipboardService.SetText(ChangeSummaryTextFormatter.Format(summary, batch.CheckedAt, selectedGroups));
-        await ShowCopiedToastAsync().ConfigureAwait(false);
-        return true;
+        if (batch is null || _viewModelFactory is null || _clipboardService is null) return Task.FromResult(false);
+        var selectedGroups = CalendarState.SelectedGroups.ToHashSet(StringComparer.Ordinal);
+        var summary = _viewModelFactory.HistorySummary(_history, batch, selectedGroups, UserRoleCategories.For(_state.Roles));
+        if (mineOnly && summary.MineCount == 0) return Task.FromResult(false);
+        _clipboardService.SetText(ChangeSummaryTextFormatter.FormatForClipboard(summary, _viewModelFactory.LocalTime(batch.CheckedAt), selectedGroups, mineOnly));
+        return Task.FromResult(true);
     }
 
-    private async Task<bool> CopyComparisonAsync(CancellationToken cancellationToken)
+    private Task<bool> CopyComparisonAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_comparison is null || _snapshot is null || _clipboardService is null) return false;
-        var selectedGroups = new HashSet<string>(_state.SelectedGroups, StringComparer.OrdinalIgnoreCase);
-        _clipboardService.SetText(ChangeSummaryTextFormatter.Format(_comparison.Summary, _snapshot.RetrievedAt, selectedGroups));
-        await ShowCopiedToastAsync().ConfigureAwait(false);
-        return true;
+        if (_comparison is null || _snapshot is null || _clipboardService is null || _viewModelFactory is null) return Task.FromResult(false);
+        var selectedGroups = new HashSet<string>(CalendarState.SelectedGroups, StringComparer.OrdinalIgnoreCase);
+        _clipboardService.SetText(ChangeSummaryTextFormatter.FormatForClipboard(_comparison.Summary, _viewModelFactory.LocalTime(_snapshot.RetrievedAt), selectedGroups));
+        return Task.FromResult(true);
     }
 
-    private async Task<bool> ExportCalendarAsync(IReadOnlyList<string> eventIds, CancellationToken cancellationToken)
+    private async Task<WebCommandResult> ExportCalendarAsync(IReadOnlyList<string> eventIds, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var snapshot = _snapshot;
-        if (snapshot is null || eventIds.Count == 0) return false;
+        if (snapshot is null || eventIds.Count == 0) return WebCommandResult.Rejected;
         var byId = snapshot.Events.ToDictionary(item => item.Id, StringComparer.Ordinal);
         var events = new List<CalendarEvent>(eventIds.Count);
         foreach (var id in eventIds)
         {
-            if (!byId.TryGetValue(id, out var item)) return false;
+            if (!byId.TryGetValue(id, out var item)) return WebCommandResult.Rejected;
             events.Add(item);
         }
 
         return await _window.Dispatcher.InvokeAsync(async () =>
         {
-            if (_exportInProgress) return false;
+            if (_exportInProgress) return WebCommandResult.Rejected;
             _exportInProgress = true;
             try
             {
@@ -652,26 +714,19 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
                     Filter = "Календарь iCalendar (*.ics)|*.ics",
                     FileName = $"marking-calendar-{DateOnly.FromDateTime(TimeProvider.System.GetLocalNow().DateTime):yyyy-MM-dd}.ics"
                 };
-                if (dialog.ShowDialog(_window) != true) return true;
+                if (dialog.ShowDialog(_window) != true) return WebCommandResult.Handled;
                 var writer = new AtomicFileWriter();
                 var identities = await new CalendarExportStore(AppPaths.ForCurrentUser(), writer)
                     .ResolveAsync(snapshot.Events, cancellationToken);
                 var content = new IcsCalendarWriter(ProductInfo.Name, ProductInfo.Version, TimeProvider.System).Write(events, identities);
                 await writer.WriteTextAsync(dialog.FileName, content, cancellationToken);
-                return true;
+                return WebCommandResult.Saved(dialog.FileName);
             }
             finally
             {
                 _exportInProgress = false;
             }
         }).Task.Unwrap().ConfigureAwait(false);
-    }
-
-    private async Task ShowCopiedToastAsync()
-    {
-        _toast = new ToastViewModel("success", "Сводка скопирована");
-        await SendStateAsync().ConfigureAwait(false);
-        _toast = null;
     }
 
     private async Task<IReadOnlyList<SnapshotArchiveInfo>> BuildArchiveListAsync(CancellationToken cancellationToken)
@@ -735,7 +790,7 @@ public sealed class AppBootstrapper(MainWindow window, IAppLogger logger) : IDis
             _logger.Log(AppLogLevel.Warning, "products", "Сохранённый товарный справочник недоступен, используется встроенный.", error);
             _productCatalog = bundled;
         }
-        if (_productCatalog is not null) _products = new ProductCatalogViewModel(_productCatalog, "cached", "Показана сохранённая версия");
+        if (_productCatalog is not null) _products = new ProductCatalogViewModel(_productCatalog, "cached", ProductSource);
     }
 
     private async Task<ProductCatalog?> LoadBundledProductsAsync(CancellationToken cancellationToken)

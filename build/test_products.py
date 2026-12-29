@@ -2,6 +2,7 @@
 import json
 import io
 import re
+import shutil
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 import tempfile
@@ -204,17 +205,43 @@ class ProductTests(unittest.TestCase):
             changed = json.loads(path.read_text(encoding="utf-8"))
             self.assertNotEqual(old["revision"], changed["revision"])
 
-    def test_rename_changes_revision_but_keeps_list_change_date(self):
+    def test_rename_and_url_change_keep_list_date_across_schema_two_hash_migration(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(products, "fetch_page", side_effect=fetch):
-            products.check(directory)
-            path = Path(directory) / "products.json"
-            old = json.loads(path.read_text(encoding="utf-8"))
-            old["groups"][0]["revision"] = "computed-with-old-name"
-            path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
-            products.check(directory)
-            new = json.loads(path.read_text(encoding="utf-8"))["groups"][0]
-            self.assertNotEqual("computed-with-old-name", new["revision"])
-            self.assertEqual(old["groups"][0]["changedAt"], new["changedAt"])
+            root = Path(directory)
+            config = root / "assets/groups/groups.json"
+            config.parent.mkdir(parents=True)
+            shutil.copytree(products.ROOT / "assets/products", root / "assets/products")
+            group = {"name": "Пиво", "link": "/business/projects/beer/", "goodsUrl": "/business/projects/beer/goods/"}
+
+            def publish():
+                config.write_text(json.dumps({"groups": [group]}), encoding="utf-8")
+                with patch.object(products, "ROOT", root):
+                    self.assertEqual(0, products.check(root))
+                return json.loads((root / "products.json").read_text(encoding="utf-8"))
+
+            catalog = publish()
+            old = catalog["groups"][0]
+            legacy = {key: old[key] for key in ("sourceHeading", "conditions", "examples", "scope")}
+            legacy["rows"] = [{key: value for key, value in row.items() if key != "meanings"} for row in old["rows"]]
+            old["sourceHash"] = products.digest(legacy)
+            old["changedAt"] = "2026-01-01T00:00:00Z"
+            (root / "products.json").write_text(json.dumps(catalog), encoding="utf-8")
+            group["name"] = "Пивная продукция"
+            renamed = publish()["groups"][0]
+            self.assertNotEqual(old["revision"], renamed["revision"])
+            self.assertEqual(old["changedAt"], renamed["changedAt"])
+
+            group["goodsUrl"] = "/business/projects/beer/new-goods/"
+            moved = publish()["groups"][0]
+            self.assertNotEqual(renamed["revision"], moved["revision"])
+            self.assertEqual(renamed["sourceHash"], moved["sourceHash"])
+            self.assertEqual(old["changedAt"], moved["changedAt"])
+            self.assertTrue(moved["scope"]["sourceUrl"].endswith("/new-goods/"))
+            self.assertEqual(moved["sourceUrl"], moved["scope"]["sourceUrl"])
+
+            with patch.object(products, "fetch_page", side_effect=lambda url: fetch(url).replace("пиво крепостью", "пиво иной крепостью")):
+                changed = publish()["groups"][0]
+            self.assertNotEqual(moved["changedAt"], changed["changedAt"])
 
     def test_dry_run_writes_nothing_but_partial_first_fetch_publishes_valid_groups(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(products, "fetch_page", side_effect=fetch):

@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace MarkingCalendar.Core.Events;
 
 public sealed record CalendarEvent(
@@ -9,7 +11,13 @@ public sealed record CalendarEvent(
     string Type,
     string Stage,
     string Description,
-    Uri? Url);
+    Uri? Url)
+{
+    public string ComputeId() => EventId.FromCanonicalContent(string.Join('|',
+        Start?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "",
+        End?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "",
+        Period, Group, Type, Stage, Description, Url?.AbsoluteUri ?? ""));
+}
 
 public sealed class CalendarEventValidationException(string message) : Exception(message);
 

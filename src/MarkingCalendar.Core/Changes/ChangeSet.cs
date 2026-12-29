@@ -36,7 +36,9 @@ public sealed record ChangeSet
     public IReadOnlyList<GroupRenamed> GroupsRenamed { get; }
     public int Total => Added.Count + Removed.Count + Moved.Count + Changed.Count;
     public int GroupTotal => GroupsAdded.Count + GroupsRemoved.Count + GroupsRenamed.Count;
-    public bool HasChanges => Total > 0 || GroupTotal > 0;
+    [JsonIgnore]
+    public int TotalIncludingGroups => Total + GroupTotal;
+    public bool HasChanges => TotalIncludingGroups > 0;
 
     public static ChangeSet Empty { get; } = new([], [], [], []);
 }

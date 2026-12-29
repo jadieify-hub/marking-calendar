@@ -18,7 +18,7 @@ public static class GroupSubscriptionUpdater
         var applied = new List<AppliedGroupRename>();
         var processed = state.ProcessedGroupRenameBatchIds.ToHashSet(StringComparer.Ordinal);
         var stateChanged = false;
-        foreach (var batch in batches.OrderBy(item => item.CheckedAt).ThenBy(item => item.Id, StringComparer.Ordinal))
+        foreach (var batch in batches.OrderByDescending(item => item.CheckedAt).Reverse())
         {
             if (batch.Changes.GroupsRenamed.Count == 0 || !processed.Add(batch.Id)) continue;
             stateChanged = true;

@@ -53,7 +53,7 @@ public sealed class PublicHistoryClient(
             var historyUrl = ValidateUrl(new Uri(_manifestUrl, manifest.Files.History));
             var groupsUrl = ValidateUrl(new Uri(_manifestUrl, manifest.GroupsUrl));
             var history = await ReadAsync<ChangeHistory>(historyUrl, HistoryLimit, timeout.Token).ConfigureAwait(false);
-            if (history.Batches is null || history.Batches.Count != manifest.BatchCount || history.Batches.Count > 500)
+            if (!history.HasValidStructure() || history.Batches.Count != manifest.BatchCount)
             {
                 throw new PublicHistoryException("Общая история не соответствует манифесту.");
             }

@@ -70,7 +70,7 @@ export interface GroupSuggestionViewModel {
 }
 
 export interface UserProfileViewModel {
-  readonly roles: ReadonlyArray<{ readonly id: string; readonly label: string }>;
+  readonly roles: ReadonlyArray<{ readonly id: string; readonly label: string; readonly categories: readonly CategoryId[] }>;
   readonly sectors: ReadonlyArray<{ readonly id: string; readonly label: string; readonly activeGroupCount: number; readonly groupKeys: ReadonlyArray<string> }>;
   readonly selectedRoles: ReadonlyArray<string>;
   readonly selectedSectors: ReadonlyArray<string>;
@@ -95,6 +95,7 @@ export interface EventLineageEntryViewModel {
   readonly checkedAt: string;
   readonly previousStart: string | null;
   readonly previousEnd: string | null;
+  readonly periodChange?: string | null;
   readonly previousStage: string | null;
   readonly previousDescription: string | null;
   readonly changedFields: ReadonlyArray<ChangedFieldViewModel>;
@@ -201,7 +202,7 @@ export interface AppViewModel {
   readonly archives: ReadonlyArray<ArchiveViewModel>;
   readonly comparison: ComparisonViewModel | null;
   readonly history: { readonly unreadCount: number; readonly batches: ReadonlyArray<ChangeBatchViewModel> };
-  readonly status: { readonly kind: "checking" | "ready" | "updated" | "error"; readonly message: string; readonly checkedAt?: string | null };
+  readonly status: { readonly kind: "checking" | "ready" | "updated" | "error"; readonly message: string; readonly checkedAt?: string | null; readonly source?: string; readonly productsChecking?: boolean };
   readonly updateNotice: UpdateNoticeViewModel | null;
   readonly toast: {
     readonly kind: "error" | "success";
@@ -221,7 +222,7 @@ export type UiCommand =
   | { readonly type: "refresh" }
   | { readonly type: "openChanges"; readonly batchId: string }
   | { readonly type: "dismissNotice"; readonly batchId: string }
-  | { readonly type: "markHistorySeen" }
+  | { readonly type: "markHistorySeen"; readonly batchIds: readonly string[] }
   | { readonly type: "setGroups"; readonly groups: ReadonlyArray<string>; readonly selectionRevision?: number }
   | { readonly type: "setTheme"; readonly theme: ThemePreference }
   | { readonly type: "setPublicHistory"; readonly enabled: boolean }
@@ -230,7 +231,7 @@ export type UiCommand =
   | { readonly type: "saveProfile"; readonly roles: ReadonlyArray<string>; readonly sectors: ReadonlyArray<string>; readonly groups: ReadonlyArray<string>; readonly manualGroups: Readonly<Record<string, boolean>>; readonly selectionRevision?: number }
   | { readonly type: "skipProfile" }
   | { readonly type: "compareWith"; readonly id: string }
-  | { readonly type: "copyBatch"; readonly batchId: string }
+  | { readonly type: "copyBatch"; readonly batchId: string; readonly mineOnly?: boolean }
   | { readonly type: "copyNotice"; readonly batchId: string }
   | { readonly type: "copyComparison" }
   | { readonly type: "openExternal"; readonly url: string }
@@ -240,4 +241,9 @@ export type UiCommand =
   | { readonly type: "exportCalendar"; readonly eventIds: ReadonlyArray<string> }
   | { readonly type: "printCalendar" | "saveCalendarPdf" };
 
-export type CommandSink = (command: UiCommand) => void;
+export interface CommandResult {
+  readonly ok: boolean;
+  readonly message: string | null;
+}
+
+export type CommandSink = (command: UiCommand) => void | Promise<CommandResult>;

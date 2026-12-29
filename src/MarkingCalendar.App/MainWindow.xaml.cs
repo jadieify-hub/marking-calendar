@@ -11,7 +11,8 @@ namespace MarkingCalendar.App;
 public partial class MainWindow : Window
 {
     private WebMessageRouter? _router;
-    private Uri? _dependencyDownloadUri;
+    private static readonly Uri IssuesUri = new(ProductInfo.RepositoryUrl + "/issues");
+    private Uri _recoveryUri = IssuesUri;
     private readonly IAppLogger? _logger;
     private readonly string _browserDataDirectory;
     private Func<string, Task>? _reportCommandFailure;
@@ -95,16 +96,16 @@ public partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    public Task PrintCalendarAsync(bool savePdf, CancellationToken cancellationToken) =>
-        UiDispatcher.InvokeAsync(Dispatcher, async () =>
+    public Task<WebCommandResult> PrintCalendarAsync(bool savePdf, CancellationToken cancellationToken) =>
+        Dispatcher.InvokeAsync(async () =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             var browser = Browser.CoreWebView2 ?? throw new InvalidOperationException("Интерфейс ещё не готов к печати.");
-            if (_pdfInProgress) return;
+            if (_pdfInProgress) return WebCommandResult.Rejected;
             if (!savePdf)
             {
                 browser.ShowPrintUI(CoreWebView2PrintDialogKind.Browser);
-                return;
+                return WebCommandResult.Handled;
             }
 
             _pdfInProgress = true;
@@ -117,7 +118,7 @@ public partial class MainWindow : Window
                     Filter = "Документ PDF (*.pdf)|*.pdf",
                     FileName = $"Календарь маркировки-{DateTime.Today:yyyy-MM-dd}.pdf"
                 };
-                if (dialog.ShowDialog(this) != true) return;
+                if (dialog.ShowDialog(this) != true) return WebCommandResult.Handled;
                 var temporary = $"{dialog.FileName}.{Guid.NewGuid():N}.tmp.pdf";
                 try
                 {
@@ -131,6 +132,7 @@ public partial class MainWindow : Window
                         throw new IOException("WebView2 не смог создать PDF.");
                     cancellationToken.ThrowIfCancellationRequested();
                     File.Move(temporary, dialog.FileName, overwrite: true);
+                    return WebCommandResult.Saved(dialog.FileName);
                 }
                 finally
                 {
@@ -138,7 +140,7 @@ public partial class MainWindow : Window
                 }
             }
             finally { _pdfInProgress = false; }
-        });
+        }).Task.Unwrap();
 
     public void PostOpenChanges(string batchId)
     {
@@ -152,8 +154,9 @@ public partial class MainWindow : Window
         LoadingPanel.Visibility = Visibility.Collapsed;
         ErrorMessage.Text = message;
         ErrorDetails.Text = details;
-        _dependencyDownloadUri = downloadUri;
-        DependencyDownloadButton.Visibility = downloadUri is null ? Visibility.Collapsed : Visibility.Visible;
+        _recoveryUri = downloadUri ?? IssuesUri;
+        RecoveryAddress.Text = _recoveryUri.AbsoluteUri;
+        RecoveryButton.Content = downloadUri is null ? "Сообщить об ошибке" : "Скачать компонент";
         ErrorPanel.Visibility = Visibility.Visible;
     }
 
@@ -163,7 +166,17 @@ public partial class MainWindow : Window
         try
         {
             var result = await _router.HandleAsync(e.WebMessageAsJson, CancellationToken.None);
-            if (result.Kind == WebCommandKind.Failed && result.Message is not null)
+            if (result.RequestId is { } requestId)
+            {
+                Browser.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(new
+                {
+                    type = "commandResult",
+                    requestId,
+                    ok = result.Kind == WebCommandKind.Handled,
+                    message = result.Message ?? (result.Kind == WebCommandKind.Rejected ? "Команда отклонена." : null)
+                }));
+            }
+            else if (result.Kind == WebCommandKind.Failed && result.Message is not null)
             {
                 await ReportCommandFailureSafelyAsync(result.Message);
             }
@@ -202,11 +215,18 @@ public partial class MainWindow : Window
 
     private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
 
-    private void DependencyDownloadButton_Click(object sender, RoutedEventArgs e)
+    private void RecoveryButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_dependencyDownloadUri is not null)
+        try
         {
-            new ShellExternalLauncher().Open(_dependencyDownloadUri);
+            new ShellExternalLauncher().Open(_recoveryUri);
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            _logger?.Log(AppLogLevel.Warning, "startup", "Не удалось открыть ссылку.", error);
+            ErrorMessage.Text = "Не удалось открыть браузер. Скопируйте адрес ниже и откройте его вручную.";
+            RecoveryAddress.Focus();
+            RecoveryAddress.SelectAll();
         }
     }
 }

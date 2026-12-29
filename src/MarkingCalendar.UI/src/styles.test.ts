@@ -17,10 +17,22 @@ function contrast(first: string, second: string): number {
   return ((lighter ?? 0) + 0.05) / ((darker ?? 0) + 0.05);
 }
 
+it("keeps labels on accent buttons and notification counts readable in both themes", () => {
+  const themes = Array.from(stylesheet.matchAll(/:root[^{]*\{([^}]*--accent:[^}]*)\}/g));
+  expect(themes.length).toBeGreaterThanOrEqual(2);
+  for (const [, block] of themes) {
+    const colors = new Map(Array.from(block!.matchAll(/--([\w-]+):\s*(#[0-9a-f]{6})/gi),
+      match => [match[1], match[2]]));
+    const text = colors.get("on-accent");
+    expect(text).toBeDefined();
+    for (const bg of ["accent", "today"]) expect(contrast(text!, colors.get(bg)!)).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
 describe("light theme", () => {
   it("keeps secondary text readable on its light backgrounds", () => {
     const backgrounds = [lightVariables.get("surface"), lightVariables.get("bg")];
-    const secondaryText = [lightVariables.get("text-soft"), lightVariables.get("muted")];
+    const secondaryText = [lightVariables.get("text-soft"), lightVariables.get("muted"), lightVariables.get("danger")];
 
     for (const foreground of secondaryText) {
       for (const background of backgrounds) {

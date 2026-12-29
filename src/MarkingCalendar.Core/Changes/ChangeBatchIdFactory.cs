@@ -5,10 +5,19 @@ namespace MarkingCalendar.Core.Changes;
 
 public static class ChangeBatchIdFactory
 {
-    public static string FromSnapshots(string? previousSnapshotId, string currentSnapshotId)
+    public static string FromSnapshots(string? previousSnapshotId, string currentSnapshotId, ChangeHistory? history = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(currentSnapshotId);
-        return EventId.FromCanonicalContent($"{previousSnapshotId ?? "initial"}|{currentSnapshotId}");
+        var pair = $"{previousSnapshotId ?? "initial"}|{currentSnapshotId}";
+        if (previousSnapshotId is null || history is null) return EventId.FromCanonicalContent(pair);
+
+        // Общая история может уже содержать ожидающий локального применения переход.
+        var last = history.Batches.FirstOrDefault(batch =>
+            batch.CurrentSnapshotId == previousSnapshotId || batch.PreviousSnapshotId == previousSnapshotId);
+        if (last?.PreviousSnapshotId == previousSnapshotId && last.CurrentSnapshotId == currentSnapshotId) return last.Id;
+
+        // Привязка к последнему приходу в исходную версию различает циклы даже после обрезки истории.
+        return EventId.FromCanonicalContent(last?.CurrentSnapshotId == previousSnapshotId ? $"{pair}|{last.Id}" : pair);
     }
 
     public static string FromChanges(DateTimeOffset checkedAt, ChangeSet changes)

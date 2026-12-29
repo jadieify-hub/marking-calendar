@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Collections.Concurrent;
 using System.Windows.Threading;
 using MarkingCalendar.App.Hosting;
+using MarkingCalendar.App.Updates;
 using MarkingCalendar.App.Web;
 using MarkingCalendar.Core.Changes;
 using MarkingCalendar.Core.Events;
@@ -44,6 +45,26 @@ public sealed class AppBootstrapperTests
         Assert.Equal(calendarFails ? "ready" : "error", fixture.Read<ProductCatalogViewModel>("_products").Kind);
         await fixture.RefreshAsync();
         Assert.Equal(calendarFails ? 1 : 2, handler.Calls); // Retry failures; throttle only successful checks.
+    }
+
+    [Theory]
+    [InlineData(null, "Сообщить об ошибке")]
+    [InlineData("https://developer.microsoft.com/en-us/microsoft-edge/webview2/", "Скачать компонент")]
+    public async Task StartupError_OffersASelectableAddressAndDetailsWithoutAppendingThem(string? download, string action)
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        await fixture.OnUiAsync(() =>
+        {
+            var window = fixture.Read<MainWindow>("_window");
+            window.ShowFatalError("Сбой запуска", @"Ошибка C:\local\data", download is null ? null : new Uri(download));
+            var details = Assert.IsType<System.Windows.Controls.TextBox>(window.FindName("ErrorDetails"));
+            var address = Assert.IsType<System.Windows.Controls.TextBox>(window.FindName("RecoveryAddress"));
+            var button = Assert.IsType<System.Windows.Controls.Button>(window.FindName("RecoveryButton"));
+            Assert.True(details.IsReadOnly && address.IsReadOnly);
+            Assert.Equal(@"Ошибка C:\local\data", details.Text);
+            Assert.Equal(download ?? ProductInfo.RepositoryUrl + "/issues", address.Text);
+            Assert.Equal(action, button.Content);
+        });
     }
 
     [Fact]
@@ -179,6 +200,123 @@ public sealed class AppBootstrapperTests
     }
 
     [Fact]
+    public async Task QueuedThemeAndProfilePreserveRenameAndProcessedBatch()
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        var writer = new PausedStateWriter();
+        fixture.Set("_stateStore", new AppStateStore(fixture.Paths, writer));
+        var manual = new Dictionary<string, bool> { ["старая"] = true };
+        fixture.Set("_state", AppState.Initial.WithGroupPreferences(["старая"], manual));
+        fixture.Set("_groupMap", new GroupMap(2, "2026-10-15", [new("food", "Еда")], [new("Новая", "/milk/", ["food"])]));
+        fixture.Set("_history", new ChangeHistory([new ChangeBatch("rename", DateTimeOffset.UnixEpoch,
+            new ChangeSet([], [], [], [], groupsRenamed: [new GroupRenamed("Старая", "Новая")]))]));
+
+        var rename = fixture.InvokeAsync("ApplyGroupRenamesAsync");
+        await writer.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var theme = fixture.InvokeAsync("SetThemeAsync", "dark");
+        var profile = fixture.InvokeAsync("SaveProfileAsync", new WebProfileSelection(["retail"], [], ["старая"], manual));
+        var flushed = fixture.ReadHost().FlushStateAsync();
+        Assert.False(flushed.IsCompleted);
+        writer.Release.SetResult();
+        await Task.WhenAll(rename, theme, profile, flushed).WaitAsync(TimeSpan.FromSeconds(10));
+
+        foreach (var state in new[] { fixture.Read<AppState>("_state"), await fixture.StateStore.LoadAsync(CancellationToken.None) })
+        {
+            Assert.Equal("dark", state.Theme);
+            Assert.Equal(["retail"], state.Roles);
+            Assert.Equal(["новая"], state.SelectedGroups);
+            Assert.True(state.ManualGroups["новая"]);
+            Assert.Equal(["rename"], state.ProcessedGroupRenameBatchIds);
+            Assert.DoesNotContain("rename", state.SeenBatchIds);
+        }
+    }
+
+    private sealed class PausedStateWriter : IAtomicFileWriter
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task WriteJsonAsync<T>(string destination, T value, CancellationToken cancellationToken)
+        {
+            if (Started.TrySetResult()) await Release.Task.WaitAsync(cancellationToken);
+            await new AtomicFileWriter().WriteJsonAsync(destination, value, cancellationToken);
+        }
+
+        public Task WriteTextAsync(string destination, string value, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task SyncPublicHistoryAsync_IgnoresOlderMapAndAcceptsNewerMap()
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        var maps = new GroupMapStore(fixture.Paths, new AtomicFileWriter());
+        var map = new GroupMap(2, "2026-10-15", [], []);
+        await maps.SaveAsync(map, CancellationToken.None);
+        fixture.Set("_groupMapStore", maps);
+        fixture.Set("_groupMap", map);
+        fixture.Set("_stateStore", fixture.StateStore);
+        foreach (var (offered, expected) in new[] { ("2026-10-13", "2026-10-15"), ("2026-10-16", "2026-10-16") })
+        {
+            using var http = new HttpClient(new HistoryHandler(map with { UpdatedAt = offered }));
+            fixture.Set("_publicHistoryClient", new PublicHistoryClient(http, new Uri("https://raw.githubusercontent.com/jadieify-hub/marking-calendar/data/manifest.json")));
+            fixture.Set("_state", AppState.Initial);
+            await fixture.InvokeAsync("SyncPublicHistoryAsync");
+            Assert.NotNull(fixture.Read<AppState>("_state").LastPublicHistorySync);
+            Assert.Equal(expected, fixture.Read<GroupMap>("_groupMap").UpdatedAt);
+            Assert.Equal(expected, (await maps.LoadAsync(CancellationToken.None))!.UpdatedAt);
+        }
+    }
+
+    private sealed class HistoryHandler(GroupMap map) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            object body = Path.GetFileName(request.RequestUri!.AbsolutePath) switch
+            {
+                "manifest.json" => new PublicHistoryManifest(1, DateTimeOffset.UtcNow, "test", 100, 0, new PublicHistoryFiles()),
+                "groups.json" => map,
+                _ => ChangeHistory.Empty
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent(JsonSerializer.Serialize(body, JsonDefaults.Options)) });
+        }
+    }
+
+    [Fact]
+    public async Task Profile_SameLinkUsesCalendarNameAndRetainsExclusionsAcrossSnapshots()
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        var store = fixture.StateStore;
+        fixture.Set("_stateStore", store);
+        var map = new GroupMap(2, "2026-10-15", [new("auto", "Авто")],
+            [new("Шины новые", "/tyres/", ["auto"]), new("Архив", "/old/", ["auto"]), new("Временно нет", "/absent/", ["auto"])]);
+        var snapshot = CalendarSnapshot.Create(DateTimeOffset.UnixEpoch, new Uri("https://example.test"),
+            [Snapshot().Events[0] with { Group = "Шины", Url = new Uri("https://example.test/tyres/") },
+             Snapshot().Events[0] with { Id = "old", Group = "Архив (завершён)", Url = new Uri("https://example.test/old/") }]);
+        fixture.Set("_snapshot", snapshot);
+        fixture.Set("_groupMap", map);
+        var factory = new AppViewModelFactory(new ChangeSummaryFactory(), TimeProvider.System);
+        AppViewModel Display(CalendarSnapshot calendar, AppState state) => factory.Create(calendar, ChangeHistory.Empty,
+            new AppStatusViewModel("ready", "Готово"), null, state, groupMap: map);
+        await fixture.InvokeAsync("SaveProfileAsync", new WebProfileSelection([], ["auto"], [], new Dictionary<string, bool>()));
+        var saved = await store.LoadAsync(CancellationToken.None);
+        var model = Display(snapshot, saved);
+        Assert.Equal(["шины"], model.SelectedGroups);
+        Assert.Equal(["шины", "временно нет"], Assert.Single(model.Profile.Sectors).GroupKeys);
+
+        fixture.Set("_state", saved);
+        await fixture.InvokeAsync("SetGroupsAsync", (object)Array.Empty<string>());
+        saved = await store.LoadAsync(CancellationToken.None);
+        Assert.Empty(Display(snapshot, saved).SelectedGroups);
+        Assert.False(Display(snapshot, saved).Profile.ManualGroups["шины"]);
+        Assert.Contains("временно нет", saved.SelectedGroups);
+        var previous = snapshot with { Events = [snapshot.Events[0] with { Group = "Шины новые" }] };
+        Assert.False(Display(previous, saved).Profile.ManualGroups["шины новые"]);
+        Assert.Empty(Display(previous, saved).SelectedGroups);
+    }
+
+    [Fact]
     public async Task SaveProfileAsync_RetainsExplicitGroupsAfterReloadAndSectorRemoval()
     {
         await using var fixture = await Fixture.CreateAsync(new FixedSource());
@@ -252,24 +390,80 @@ public sealed class AppBootstrapperTests
     }
 
     [Theory]
-    [InlineData(true, "Открыта встроенная версия")]
-    [InlineData(false, "Открыта резервная копия от 02.09.2026, 10:00")]
-    public async Task RefreshAsync_FailedOrRejectedUpdateWithFallbackReportsErrorAndKeepsFallbackMessage(
+    [InlineData(true, "Встроенная версия")]
+    [InlineData(false, "Резервная копия")]
+    public async Task RefreshAsync_FailedOrRejectedUpdateKeepsSourceAndReportsReason(
         bool sourceFails,
-        string fallbackMessage)
+        string sourceName)
     {
         ICalendarSource source = sourceFails ? new FixedSource { Fail = true } : new RejectingSource();
         await using var fixture = await Fixture.CreateAsync(source);
-        var fallback = new AppStatusViewModel("ready", fallbackMessage);
-        fixture.Set("_fallbackStatus", fallback);
-        fixture.Set("_status", fallback);
+        fixture.Set("_status", new AppStatusViewModel("ready", "", Source: sourceName));
 
         await fixture.RefreshAsync();
 
         var failed = fixture.Read<AppStatusViewModel>("_status");
         Assert.Equal("error", failed.Kind);
-        Assert.Equal(fallbackMessage, failed.Message);
+        Assert.Equal(sourceName, failed.Source);
+        Assert.Equal(sourceFails ? "Источник недоступен" : "Источник вернул пустой календарь.", failed.Message);
         Assert.NotNull(failed.CheckedAt);
+    }
+
+    [Fact]
+    public async Task MarkHistorySeenAsync_IgnoresHiddenAndUnknownBatches()
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        fixture.Set("_stateStore", fixture.StateStore);
+        var changes = new ChangeSet(Snapshot().Events, [], [], []);
+        fixture.Set("_history", new ChangeHistory([new("mine", DateTimeOffset.UtcNow, changes),
+            new("hidden", DateTimeOffset.UtcNow, changes)]));
+        await fixture.InvokeAsync("MarkHistorySeenAsync", new List<string> { "mine", "missing" });
+        Assert.Equal(["mine"], fixture.Read<AppState>("_state").SeenBatchIds);
+    }
+
+    [Fact]
+    public async Task DismissNoticeAsync_LeavesATruncatedPreviewUnreadUntilOpened()
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        fixture.Set("_stateStore", fixture.StateStore);
+        var rows = Enumerable.Range(1, 14).Select(id => Snapshot().Events[0] with { Id = id.ToString(System.Globalization.CultureInfo.InvariantCulture) }).ToArray();
+        var full = new ChangeBatch("full", DateTimeOffset.UtcNow, new ChangeSet([rows[0]], [], [], []));
+        var truncated = new ChangeBatch("many", DateTimeOffset.UtcNow, new ChangeSet(rows, [], [], []));
+        fixture.Set("_history", new ChangeHistory([full, truncated]));
+
+        foreach (var batch in new[] { full, truncated })
+        {
+            fixture.Set("_notice", batch);
+            await fixture.InvokeAsync("DismissNoticeAsync", batch.Id);
+            Assert.Null(fixture.Read<ChangeBatch?>("_notice"));
+        }
+        Assert.Equal(["full"], fixture.Read<AppState>("_state").SeenBatchIds);
+    }
+
+    [Fact]
+    public async Task CopyNoticeAsync_CopiesActualNoticeAfterPublicChainReplacesLocalBatch()
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        var copied = new List<string>();
+        fixture.Set("_clipboardService", new WpfClipboardService(copied.Add));
+        fixture.Set("_summaryFactory", new ChangeSummaryFactory());
+        fixture.Set("_stateStore", fixture.StateStore);
+        var at = DateTimeOffset.UtcNow;
+        var local = new ChangeBatch("local", at, new ChangeSet([Snapshot().Events[0]], [], [], []), "a", "c");
+        var history = ChangeHistoryMerger.Merge(new ChangeHistory([local]), new ChangeHistory([
+            new ChangeBatch("first", at.AddMinutes(-2), ChangeSet.Empty, "a", "b", ChangeBatchSources.Public),
+            new ChangeBatch("second", at.AddMinutes(-1), ChangeSet.Empty, "b", "c", ChangeBatchSources.Public)]));
+        fixture.Set("_history", history);
+        fixture.Set("_notice", local);
+        Assert.DoesNotContain(history.Batches, batch => batch.Id == local.Id);
+        Assert.True(await (Task<bool>)fixture.InvokeAsync("CopyNoticeAsync", local.Id));
+        Assert.Contains("Бакалея", Assert.Single(copied));
+        await fixture.InvokeAsync("DismissNoticeAsync", local.Id);
+        Assert.DoesNotContain(local.Id, fixture.Read<AppState>("_state").SeenBatchIds);
+        Assert.False(await (Task<bool>)fixture.InvokeAsync("CopyNoticeAsync", local.Id));
+        Assert.False(await (Task<bool>)fixture.InvokeAsync("CopyNoticeAsync", "missing"));
+        Assert.Single(copied);
+        Assert.Equal(2, fixture.Read<ChangeHistory>("_history").Batches.Count);
     }
 
     [Fact]
@@ -304,6 +498,48 @@ public sealed class AppBootstrapperTests
 
         Assert.Equal(1, source.Calls);
         Assert.NotNull(fixture.Read<ChangeBatch?>("_notice"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadyAsync_CloseCancelsAppVersionCheckOrDownload(bool downloading)
+    {
+        await using var fixture = await Fixture.CreateAsync(new FixedSource());
+        var source = new PausedVersionSource(downloading);
+        var service = new AppUpdateService(source);
+        fixture.Set("_appUpdateService", service);
+        await fixture.InvokeAsync("ReadyAsync");
+        await source.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await fixture.DisposeHostAsync();
+        await fixture.Read<Task>("_appUpdateTask").WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(source.Token.IsCancellationRequested);
+        Assert.Empty(fixture.Logger.Errors);
+        Assert.False(service.ApplyAndRestart());
+    }
+
+    private sealed class PausedVersionSource(bool downloading) : IAppUpdateSource
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public CancellationToken Token { get; private set; }
+
+        public async Task<AppUpdateRelease?> CheckAsync(CancellationToken cancellationToken)
+        {
+            if (!downloading) await PauseAsync(cancellationToken);
+            return new AppUpdateRelease("1.0", new object());
+        }
+
+        public Task DownloadAsync(AppUpdateRelease release, IProgress<int> progress, CancellationToken cancellationToken) =>
+            PauseAsync(cancellationToken);
+
+        private Task PauseAsync(CancellationToken token)
+        {
+            Token = token;
+            Entered.SetResult();
+            return Task.Delay(Timeout.Infinite, token);
+        }
+
+        public void ApplyAndRestart(AppUpdateRelease release) => throw new NotSupportedException();
     }
 
     [Fact]
@@ -347,11 +583,11 @@ public sealed class AppBootstrapperTests
 
     private static CalendarSnapshot Snapshot(bool moved = false)
     {
-        var date = new DateOnly(2026, moved ? 11 : 10, 1);
+        var item = new CalendarEvent("", new DateOnly(2026, moved ? 11 : 10, 1), null, "с октября", "Бакалея", "Маркировка", "Старт", "Описание", null);
         return CalendarSnapshot.Create(
             new DateTimeOffset(2026, 9, 5, moved ? 8 : 7, 0, 0, TimeSpan.Zero),
             new Uri("https://example.test/calendar"),
-            [new CalendarEvent(moved ? "moved" : "original", date, null, "с октября", "Бакалея", "Маркировка", "Старт", "Описание", null)]);
+            [item with { Id = item.ComputeId() }]);
     }
 
     private sealed class RecordingSummaryFactory : IChangeSummaryFactory
@@ -446,7 +682,8 @@ public sealed class AppBootstrapperTests
         }
 
         public CalendarStore Store { get; }
-        public AppStateStore StateStore => new(new AppPaths(_root), new AtomicFileWriter());
+        public AppPaths Paths => new(_root);
+        public AppStateStore StateStore => new(Paths, new AtomicFileWriter());
         public ProductCatalogStore ProductStore => new(new AppPaths(_root), new AtomicFileWriter());
         public string ProductFile => new AppPaths(_root).ProductCatalogFile;
         public RecordingLogger Logger { get; }
@@ -502,6 +739,8 @@ public sealed class AppBootstrapperTests
             .GetMethod(method, PrivateInstance)!.Invoke(_bootstrapper, [.. arguments, CancellationToken.None])!;
 
         public Task OnUiAsync(Action action) => _dispatcher.InvokeAsync(action).Task;
+
+        public AppBootstrapper ReadHost() => _bootstrapper;
 
         public Task DisposeHostAsync() => OnUiAsync(_bootstrapper.Dispose);
 

@@ -6,14 +6,19 @@ export function createPrintCalendar(
   const sheet = document.createElement("section");
   sheet.className = "print-calendar";
   const heading = document.createElement("h1");
-  heading.textContent = "Календарь маркировки";
-  const metadata = document.createElement("p");
-  metadata.textContent = `Данные от ${updatedAt} · Событий: ${events.length}`;
+  heading.textContent = `Календарь маркировки · Событий: ${events.length}`;
   const selection = document.createElement("p");
   selection.textContent = filters;
-  sheet.append(heading, metadata, selection);
+  sheet.append(heading, selection);
   const table = document.createElement("table");
-  const head = table.createTHead().insertRow();
+  const cols = document.createElement("colgroup");
+  for (let i = 0; i < 4; i++) cols.append(document.createElement("col"));
+  table.append(cols);
+  const header = table.createTHead();
+  const summary = header.insertRow().insertCell();
+  summary.colSpan = 4;
+  summary.textContent = `Календарь маркировки · Данные от ${updatedAt}`;
+  const head = header.insertRow();
   for (const label of ["Срок", "Товарная группа", "Тип события", "Событие"]) {
     const cell = document.createElement("th");
     cell.scope = "col";

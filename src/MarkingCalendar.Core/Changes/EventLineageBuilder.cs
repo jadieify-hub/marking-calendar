@@ -9,7 +9,8 @@ public sealed record EventLineageEntry(
     DateOnly? PreviousEnd,
     string? PreviousStage,
     string? PreviousDescription,
-    IReadOnlyList<ChangedField> ChangedFields);
+    IReadOnlyList<ChangedField> ChangedFields,
+    string? PeriodChange = null);
 
 public sealed record EventLineage(
     IReadOnlyList<EventLineageEntry> Entries,
@@ -41,50 +42,29 @@ public sealed class EventLineageBuilder
     private static EventLineage Follow(string eventId, IReadOnlyList<IndexedBatch> batches)
     {
         var entries = new List<EventLineageEntry>();
-        var visitedIds = new HashSet<string>(StringComparer.Ordinal);
         var currentId = eventId;
-        var nextBatch = 0;
         var moveCount = 0;
         DateTimeOffset? firstSeen = null;
-        while (nextBatch < batches.Count && visitedIds.Add(currentId))
+        foreach (var batch in batches)
         {
-            var matched = false;
-            for (var index = nextBatch; index < batches.Count; index++)
+            if (batch.ChangesByCurrentId.TryGetValue(currentId, out var change))
             {
-                var batch = batches[index];
-                if (batch.ChangesByCurrentId.TryGetValue(currentId, out var change))
-                {
-                    entries.Add(new EventLineageEntry(
-                        batch.CheckedAt,
-                        change.Kind,
-                        change.Previous.Start,
-                        change.Previous.End,
-                        change.Previous.Stage,
-                        change.Previous.Description,
-                        change.WordingChanged ? change.GetChangedFields() : []));
-                    if (change.Kind == ChangeKind.Moved)
-                    {
-                        moveCount++;
-                    }
-
-                    currentId = change.Previous.Id;
-                    nextBatch = index + 1;
-                    matched = true;
-                    break;
-                }
-
-                if (batch.AddedIds.Contains(currentId))
-                {
-                    entries.Add(new EventLineageEntry(batch.CheckedAt, ChangeKind.Added, null, null, null, null, []));
-                    firstSeen = batch.CheckedAt;
-                    nextBatch = batches.Count;
-                    matched = true;
-                    break;
-                }
+                entries.Add(new EventLineageEntry(
+                    batch.CheckedAt,
+                    change.Kind,
+                    change.Previous.Start,
+                    change.Previous.End,
+                    change.Previous.Stage,
+                    change.Previous.Description,
+                    change.WordingChanged ? change.GetChangedFields() : [],
+                    change.Kind == ChangeKind.Moved ? EventPeriodChangeFormatter.Format(change) : null));
+                if (change.Kind == ChangeKind.Moved) moveCount++;
+                currentId = change.Previous.Id;
             }
-
-            if (!matched)
+            else if (batch.AddedIds.Contains(currentId))
             {
+                entries.Add(new EventLineageEntry(batch.CheckedAt, ChangeKind.Added, null, null, null, null, []));
+                firstSeen = batch.CheckedAt;
                 break;
             }
         }

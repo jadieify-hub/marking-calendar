@@ -94,7 +94,13 @@ public sealed class PublicHistoryFormatterTests
         var entries = document.Root?.Elements(atom + "entry").ToArray() ?? [];
 
         Assert.Equal(50, entries.Length);
-        Assert.Equal("batch-55", entries[0].Element(atom + "id")?.Value);
+        Assert.False(string.IsNullOrWhiteSpace(document.Root?.Element(atom + "author")?.Element(atom + "name")?.Value));
+        var ids = entries.Select(entry => entry.Element(atom + "id")!.Value).ToArray();
+        Assert.Equal(50, ids.Distinct().Count());
+        Assert.All(ids, id => Assert.True(Uri.TryCreate(id, UriKind.Absolute, out _)));
+        Assert.EndsWith("#change-batch-55", ids[0], StringComparison.Ordinal);
+        Assert.Equal(xml, AtomFeedWriter.Write(new ChangeHistory(batches),
+            new Uri("https://github.com/jadieify-hub/marking-calendar/blob/data/CHANGELOG.md"), new DateOnly(2026, 9, 2)));
         Assert.Equal(TimeSpan.FromHours(3), DateTimeOffset.Parse(entries[0].Element(atom + "updated")!.Value, System.Globalization.CultureInfo.InvariantCulture).Offset);
         Assert.Equal("text", entries[0].Element(atom + "content")?.Attribute("type")?.Value);
         Assert.Equal(

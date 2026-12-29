@@ -55,7 +55,7 @@ public partial class App : System.Windows.Application
         catch (Exception error)
         {
             _logger.Log(AppLogLevel.Error, "startup", "Приложение не удалось запустить.", error);
-            window.ShowFatalError("Приложение не удалось запустить. Переустановите его или откройте раздел Issues на GitHub.", error.Message);
+            window.ShowFatalError("Переустановите приложение или сообщите об ошибке на GitHub. Технические сведения можно выделить и скопировать.", error.Message);
         }
     }
 
@@ -67,9 +67,17 @@ public partial class App : System.Windows.Application
         base.OnExit(e);
     }
 
-    private void MainWindow_Closing(object? sender, CancelEventArgs e)
+    private async void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
         if (e.Cancel || sender is not Window window || _windowPlacementStore is null) return;
+        if (_bootstrapper?.FlushStateAsync() is { IsCompleted: false } pending)
+        {
+            e.Cancel = true;
+            window.IsEnabled = false;
+            await pending;
+            window.Close();
+            return;
+        }
         try
         {
             _windowPlacementStore

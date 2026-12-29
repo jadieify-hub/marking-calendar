@@ -1,11 +1,11 @@
-import type { AppViewModel, CommandSink, UiCommand } from "./contracts";
+import type { AppViewModel, CommandResult, CommandSink, UiCommand } from "./contracts";
 
 interface HostMessageEvent {
   readonly data: unknown;
 }
 
 interface HostWebView {
-  postMessage(message: UiCommand): void;
+  postMessage(message: UiCommand & { requestId?: number }): void;
   addEventListener(type: "message", listener: (event: HostMessageEvent) => void): void;
 }
 
@@ -25,18 +25,38 @@ export function connectBridge(
   const host = (window as HostWindow).chrome?.webview;
   if (!host) {
     if (developmentFixture) queueMicrotask(() => receive(developmentFixture));
-    return { send: () => undefined };
+    return { send: () => Promise.resolve({ ok: false, message: "Команда доступна в приложении Windows." }) };
   }
 
+  let lastRequest = 0;
+  const pending = new Map<number, (result: CommandResult) => void>();
   host.addEventListener("message", (event) => {
     if (!isRecord(event.data)) return;
-    if (event.data.type === "state" && isAppViewModel(event.data.model)) receive(event.data.model);
+    if (event.data.type === "commandResult") {
+      const { requestId, ok, message } = event.data;
+      if (typeof requestId !== "number" || typeof ok !== "boolean" || !(message === null || typeof message === "string")) return;
+      pending.get(requestId)?.({ ok, message });
+      pending.delete(requestId);
+    } else if (event.data.type === "state" && isAppViewModel(event.data.model)) receive(event.data.model);
     else if (event.data.type === "openChanges" && typeof event.data.batchId === "string" && event.data.batchId.length > 0) openChanges?.(event.data.batchId);
   });
   const send: CommandSink = (command) => {
     if (command.type === "exportCalendar"
       && (!Array.isArray(command.eventIds) || command.eventIds.some((id) => typeof id !== "string" || id.length === 0))) return;
-    host.postMessage(command);
+    if (!["saveProfile", "setGroups", "setTheme", "setPublicHistory", "setChangeNotifications",
+      "hideGroupSuggestion", "skipProfile", "exportCalendar", "saveCalendarPdf", "printCalendar",
+      "copyBatch", "copyNotice", "copyComparison", "copySupportUrl", "openExternal", "openLogs", "restartForUpdate"].includes(command.type)) {
+      return host.postMessage(command);
+    }
+    const requestId = ++lastRequest;
+    return new Promise<CommandResult>(resolve => {
+      pending.set(requestId, resolve);
+      try { host.postMessage({ ...command, requestId }); }
+      catch {
+        pending.delete(requestId);
+        resolve({ ok: false, message: "Не удалось передать команду приложению." });
+      }
+    });
   };
   send({ type: "ready" });
   return { send };
@@ -72,6 +92,8 @@ function isAppViewModel(value: unknown): value is AppViewModel {
     && typeof value.status.kind === "string"
     && typeof value.status.message === "string"
     && (value.status.checkedAt == null || typeof value.status.checkedAt === "string")
+    && (value.status.source == null || typeof value.status.source === "string")
+    && (value.status.productsChecking == null || typeof value.status.productsChecking === "boolean")
     && (value.updateNotice === null || isUpdateNotice(value.updateNotice))
     && (value.toast === null || isToast(value.toast))
     && isAppUpdate(value.appUpdate)
@@ -81,7 +103,8 @@ function isAppViewModel(value: unknown): value is AppViewModel {
 function isProfile(value: unknown): boolean {
   return isRecord(value)
     && Array.isArray(value.roles)
-    && value.roles.every((item) => isRecord(item) && typeof item.id === "string" && typeof item.label === "string")
+    && value.roles.every((item) => isRecord(item) && typeof item.id === "string" && typeof item.label === "string"
+      && Array.isArray(item.categories) && item.categories.every(id => typeof id === "string"))
     && Array.isArray(value.sectors)
     && value.sectors.every((item) => isRecord(item)
       && typeof item.id === "string"
@@ -172,6 +195,7 @@ function isLineageEntry(value: unknown): boolean {
     && typeof value.checkedAt === "string"
     && (value.previousStart === null || typeof value.previousStart === "string")
     && (value.previousEnd === null || typeof value.previousEnd === "string")
+    && (value.periodChange == null || typeof value.periodChange === "string")
     && (value.previousStage === null || typeof value.previousStage === "string")
     && (value.previousDescription === null || typeof value.previousDescription === "string")
     && Array.isArray(value.changedFields)

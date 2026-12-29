@@ -3,7 +3,12 @@ using MarkingCalendar.Core.Products;
 
 namespace MarkingCalendar.App.Web;
 
-public sealed record AppStatusViewModel(string Kind, string Message, string? CheckedAt = null);
+public sealed record AppStatusViewModel(
+    string Kind,
+    string Message,
+    string? CheckedAt = null,
+    string Source = "Сохранённая копия",
+    bool ProductsChecking = false);
 public sealed record ToastViewModel(string Kind, string Message, string? Action = null, string? BatchId = null);
 public sealed record CategoryViewModel(string Id, string Label, string Color, string ColorDark);
 public sealed record ProductGroupViewModel(
@@ -25,7 +30,7 @@ public sealed record GroupSuggestionViewModel(
     int EventCount,
     string? FirstEventDate,
     string Message);
-public sealed record RoleViewModel(string Id, string Label);
+public sealed record RoleViewModel(string Id, string Label, IReadOnlyList<string> Categories);
 public sealed record SectorViewModel(string Id, string Label, int ActiveGroupCount, IReadOnlyList<string> GroupKeys);
 public sealed record UserProfileViewModel(
     IReadOnlyList<RoleViewModel> Roles,
@@ -44,7 +49,8 @@ public sealed record EventLineageEntryViewModel(
     string? PreviousEnd,
     string? PreviousStage,
     string? PreviousDescription,
-    IReadOnlyList<ChangedFieldViewModel> ChangedFields);
+    IReadOnlyList<ChangedFieldViewModel> ChangedFields,
+    string? PeriodChange);
 public sealed record CalendarEventViewModel(
     string Id,
     string? Start,

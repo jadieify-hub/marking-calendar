@@ -12,7 +12,7 @@
         <Grid x:Name="LoadingPanel" Background="#0D1118">
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                 <Border Width="48" Height="48" CornerRadius="14" Background="#6F91FF">
-                    <TextBlock Text="К" Foreground="White" FontSize="24" FontWeight="Bold"
+                    <TextBlock Text="К" Foreground="#0D1118" FontSize="24" FontWeight="Bold"
                                HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
                 <TextBlock Margin="0,18,0,0" Text="Календарь маркировки" Foreground="#F4F7FB"
@@ -28,12 +28,17 @@
                                FontSize="22" FontWeight="SemiBold" />
                     <TextBlock x:Name="ErrorMessage" Margin="0,12,0,0" Foreground="#C6D0DD"
                                TextWrapping="Wrap" LineHeight="22" />
-                    <TextBlock x:Name="ErrorDetails" Margin="0,10,0,0" Foreground="#75849A"
-                               FontSize="12" TextWrapping="Wrap" />
+                    <TextBox x:Name="ErrorDetails" Margin="0,10,0,0" Padding="5" IsReadOnly="True"
+                             AutomationProperties.Name="Технические сведения" MaxHeight="180"
+                             Background="#0D1118" Foreground="#C6D0DD" BorderBrush="#293548"
+                             FontSize="13" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" />
+                    <TextBox x:Name="RecoveryAddress" Margin="0,12,0,0" IsReadOnly="True"
+                             AutomationProperties.Name="Адрес для открытия в браузере"
+                             Background="Transparent" Foreground="#A5C3FF" BorderThickness="0"
+                             FontSize="14" TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0">
-                        <Button x:Name="DependencyDownloadButton" Content="Скачать компонент" Height="42"
-                                Padding="16,0" Margin="0,0,10,0" Visibility="Collapsed"
-                                Click="DependencyDownloadButton_Click" />
+                        <Button x:Name="RecoveryButton" Height="42" Padding="16,0"
+                                Margin="0,0,10,0" Click="RecoveryButton_Click" />
                         <Button Content="Закрыть" Width="110" Height="42" Click="CloseButton_Click" />
                     </StackPanel>
                 </StackPanel>

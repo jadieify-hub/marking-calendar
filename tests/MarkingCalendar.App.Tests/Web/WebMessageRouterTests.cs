@@ -14,10 +14,32 @@ public sealed class WebMessageRouterTests
         bool? actualPdf = null;
         var router = new WebMessageRouter(new RecordingLauncher(), new RecordingClipboard(),
             _ => Task.CompletedTask, _ => Task.CompletedTask, (_, _) => Task.CompletedTask,
-            printCalendar: (pdf, _) => { actualPdf = pdf; return Task.CompletedTask; });
+            printCalendar: (pdf, _) =>
+            {
+                actualPdf = pdf;
+                return Task.FromResult(pdf ? WebCommandResult.Saved(@"C:\private\отчёт.pdf") : WebCommandResult.Handled);
+            });
         var result = await router.HandleAsync($$"""{"type":"{{command}}"}""", CancellationToken.None);
-        Assert.Equal(WebCommandResult.Handled, result);
+        Assert.Equal(WebCommandKind.Handled, result.Kind);
+        Assert.Equal(expectedPdf ? "отчёт.pdf" : null, result.Message);
         Assert.Equal(expectedPdf, actualPdf);
+    }
+
+    [Fact]
+    public async Task PreferenceResult_CorrelatesFailedAndRejectedSavesWithTheRequest()
+    {
+        var router = new WebMessageRouter(new RecordingLauncher(), new RecordingClipboard(),
+            _ => Task.CompletedTask, _ => Task.CompletedTask, (_, _) => Task.CompletedTask,
+            preferences: new WebPreferenceHandlers((_, _) => Task.CompletedTask, (_, _) => Task.CompletedTask,
+                SaveProfile: (_, _) => throw new IOException("test write failure")));
+        var failed = await router.HandleAsync(
+            """{"type":"saveProfile","roles":[],"sectors":[],"groups":[],"requestId":42}""", CancellationToken.None);
+        Assert.Equal(42, failed.RequestId);
+        Assert.Equal(WebCommandKind.Failed, failed.Kind);
+        Assert.Equal("Не удалось сохранить настройки.", failed.Message);
+        var rejected = await router.HandleAsync("""{"type":"setTheme","theme":"?","requestId":43}""", CancellationToken.None);
+        Assert.Equal(43, rejected.RequestId);
+        Assert.Equal(WebCommandKind.Rejected, rejected.Kind);
     }
 
     [Fact]
@@ -146,23 +168,16 @@ public sealed class WebMessageRouterTests
     [Fact]
     public async Task HandleAsync_MarksHistorySeenThroughConfiguredAction()
     {
-        var called = false;
-        var router = new WebMessageRouter(
-            new RecordingLauncher(),
-            new RecordingClipboard(),
-            _ => Task.CompletedTask,
-            _ => Task.CompletedTask,
-            (_, _) => Task.CompletedTask,
-            markHistorySeen: _ =>
-            {
-                called = true;
-                return Task.CompletedTask;
-            });
+        IReadOnlyList<string>? requested = null;
+        var router = new WebMessageRouter(new RecordingLauncher(), new RecordingClipboard(),
+            _ => Task.CompletedTask, _ => Task.CompletedTask, (_, _) => Task.CompletedTask,
+            markHistorySeen: (ids, _) => { requested = ids; return Task.CompletedTask; });
 
-        var result = await router.HandleAsync("{\"type\":\"markHistorySeen\"}", CancellationToken.None);
+        var result = await router.HandleAsync("""{"type":"markHistorySeen","batchIds":["Mine-1"]}""", CancellationToken.None);
 
         Assert.Equal(WebCommandResult.Handled, result);
-        Assert.True(called);
+        Assert.Equal(["Mine-1"], requested);
+        Assert.Equal(WebCommandResult.Rejected, await router.HandleAsync("""{"type":"markHistorySeen"}""", CancellationToken.None));
     }
 
     [Fact]
@@ -304,7 +319,7 @@ public sealed class WebMessageRouterTests
             _ => Task.CompletedTask,
             _ => Task.CompletedTask,
             (_, _) => Task.CompletedTask,
-            copyBatch: (id, _) =>
+            copyBatch: (id, _, _) =>
             {
                 requested = id;
                 return Task.FromResult(false);
@@ -329,14 +344,15 @@ public sealed class WebMessageRouterTests
             exportCalendar: (ids, _) =>
             {
                 requested = ids;
-                return Task.FromResult(true);
+                return Task.FromResult(WebCommandResult.Saved(@"C:\private\выборка.ics"));
             });
 
         var result = await router.HandleAsync(
             "{\"type\":\"exportCalendar\",\"eventIds\":[\"event-2\",\"event-1\"]}",
             CancellationToken.None);
 
-        Assert.Equal(WebCommandResult.Handled, result);
+        Assert.Equal(WebCommandKind.Handled, result.Kind);
+        Assert.Equal("выборка.ics", result.Message);
         Assert.Equal(["event-2", "event-1"], requested);
     }
 
@@ -351,7 +367,7 @@ public sealed class WebMessageRouterTests
             _ => Task.CompletedTask,
             _ => Task.CompletedTask,
             (_, _) => Task.CompletedTask,
-            exportCalendar: (_, _) => Task.FromResult(true));
+            exportCalendar: (_, _) => Task.FromResult(WebCommandResult.Handled));
 
         var result = await router.HandleAsync(json, CancellationToken.None);
 

@@ -107,6 +107,41 @@ public sealed class MarkingCalendarClientTests
         Assert.Equal(expected, requested);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FetchAsync_CancellationDuringSuccessfulResponseBodyDistinguishesCaller(bool external)
+    {
+        using var caller = new CancellationTokenSource();
+        using var http = new HttpClient(new DelegateHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new CancelledBody(external ? caller : null)
+        })));
+        var client = new MarkingCalendarClient(http, new EventNormalizer(), new FixedTimeProvider());
+        if (external)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.FetchAsync(caller.Token));
+        else
+        {
+            var error = await Assert.ThrowsAsync<CalendarSourceException>(() => client.FetchAsync(caller.Token));
+            Assert.Equal(CalendarSourceError.NetworkFailure, error.Code);
+        }
+    }
+
+    private sealed class CancelledBody(CancellationTokenSource? caller) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            caller?.Cancel();
+            return Task.FromCanceled(new CancellationToken(canceled: true));
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     [Fact]
     public async Task FetchAsync_PropagatesCancellation()
     {

@@ -34,22 +34,9 @@ public sealed class MarkingCalendarClient(
         using var request = new HttpRequestMessage(HttpMethod.Get, _endpoint);
         request.Headers.UserAgent.ParseAdd($"MarkingCalendar/{_version}");
 
-        HttpResponseMessage response;
         try
         {
-            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
-        {
-            throw new CalendarSourceException(CalendarSourceError.NetworkFailure, "Не удалось связаться с источником календаря.", error);
-        }
-
-        using (response)
-        {
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 throw new CalendarSourceException(
@@ -71,6 +58,14 @@ public sealed class MarkingCalendarClient(
 
             var snapshot = CalendarSnapshot.Create(_timeProvider.GetUtcNow(), _endpoint, events);
             return new CalendarSourcePayload(snapshot, rawJson);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or OperationCanceledException)
+        {
+            throw new CalendarSourceException(CalendarSourceError.NetworkFailure, "Не удалось связаться с источником календаря.", error);
         }
     }
 }

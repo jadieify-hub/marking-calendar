@@ -93,6 +93,7 @@ public sealed class AppUpdateServiceTests
 
         Assert.True(applied);
         Assert.Same(source.Available, source.Applied);
+        Assert.False(service.ApplyAndRestart());
     }
 
     private sealed class FakeUpdateSource : IAppUpdateSource

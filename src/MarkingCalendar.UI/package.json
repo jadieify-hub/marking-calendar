@@ -1,6 +1,6 @@
 {
   "name": "@krs/marking-calendar-ui",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,7 +11,7 @@
   "devDependencies": {
     "jsdom": "30.0.1",
     "typescript": "7.0.2",
-    "vite": "8.2.2",
-    "vitest": "4.1.11"
+    "vite": "8.2.6",
+    "vitest": "4.1.12"
   }
 }
