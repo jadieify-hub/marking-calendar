@@ -147,7 +147,7 @@ mark { border-radius: 3px; background: color-mix(in srgb, var(--today) 25%, tran
 .skip-link { position: absolute; z-index: 16; top: 2px; left: 2px; padding: 8px; border: 1px solid var(--focus); background: var(--surface); color: var(--text); cursor: pointer; }
 .skip-link:not(:focus) { width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); }
 .close-filters { display: none; }
-.layout { --pinned: 0px; display: grid; grid-template-columns: 244px minmax(0, 1fr); gap: 26px; align-items: start; }
+.layout { --pinned: 0px; display: grid; grid-template-columns: max(244px, 23%) minmax(0, 1fr); gap: 26px; align-items: start; }
 .layout.is-changes { grid-template-columns: minmax(0, 1fr); }
 .sidebar { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 21px; }
 .sidebar-section { display: flex; flex-direction: column; gap: 8px; }
